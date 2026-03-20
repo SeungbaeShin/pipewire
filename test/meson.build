@@ -150,6 +150,14 @@ if default_sm == 'media-session' or default_sm == 'wireplumber'
   )
 endif
 
+test('test-record-access',
+    executable('test-record-access',
+               'test-record-access.c',
+               include_directories: pwtest_inc,
+               dependencies: [pipewire_dep, spa_dep],
+               link_with: pwtest_lib)
+)
+
 valgrind = find_program('valgrind', required: false)
 summary({'valgrind (test setup)': valgrind.found()}, bool_yn: true, section: 'Optional programs')
 if valgrind.found()
