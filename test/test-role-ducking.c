@@ -568,20 +568,24 @@ PWTEST(role_ducking_state_transitions_timed)
 	pwtest_int_eq(res, 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKING);
 
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
 	for (iters = 0;
 	     iters < 50 && pw_duck_manager_get_state(d.mgr, "Music") == PW_DUCK_STATE_DUCKING;
 	     iters++)
 		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 
 	res = pw_duck_handle_unduck(h, "Music", 50);
 	pwtest_int_eq(res, 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKING);
 
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
 	for (iters = 0;
 	     iters < 50 && pw_duck_manager_get_state(d.mgr, "Music") == PW_DUCK_STATE_UNDUCKING;
 	     iters++)
 		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
 
 	pw_impl_node_destroy(node);
@@ -855,10 +859,12 @@ PWTEST(role_ducking_multi_handle_more_aggressive_queued)
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKING);
 
 	/* Drive loop until A's ramp completes */
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
 	for (iters = 0;
 	     iters < 50 && pw_duck_manager_get_state(d.mgr, "Music") == PW_DUCK_STATE_DUCKING;
 	     iters++)
 		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
 
 	/*
 	 * After A finishes: B's queued request must be processed.

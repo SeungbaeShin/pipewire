@@ -66,6 +66,15 @@ pipewire_module_access = shared_library('pipewire-module-access', [ 'module-acce
   dependencies : pipewire_module_access_deps
 )
 
+pipewire_module_role_ducking = shared_library('pipewire-module-role-ducking',
+  [ 'module-role-ducking.c' ],
+  include_directories : [configinc],
+  install : true,
+  install_dir : modules_install_dir,
+  install_rpath: modules_install_dir,
+  dependencies : [spa_dep, mathlib, pipewire_dep],
+)
+
 pipewire_module_loopback = shared_library('pipewire-module-loopback',
   [ 'module-loopback.c' ],
   include_directories : [configinc],
