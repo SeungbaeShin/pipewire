@@ -3,6 +3,7 @@
 > **Status**: Design complete, tests written, implementation pending.
 > **Commits**:
 > - `05d849656` ducking: add REQ-2 handle-based API requirements and tests
+> - `b3499f58c` ducking: implement module-role-ducking with handle-based API (REQ-1 + REQ-2)
 
 ---
 
