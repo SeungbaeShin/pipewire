@@ -1,7 +1,8 @@
 # REQ-1: Role-Based Audio Ducking — Single-Manager API
 
 > **Status**: Design complete, tests written, implementation pending.
-> **Commits**: _(none yet)_
+> **Commits**:
+> - `05d849656` ducking: add REQ-2 handle-based API requirements and tests (req1 문서화)
 
 ---
 

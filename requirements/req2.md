@@ -1,7 +1,8 @@
 # REQ-2: Handle-Based Duck API with Multi-Handle Concurrency
 
 > **Status**: Design complete, tests written, implementation pending.
-> **Commits**: _(none yet)_
+> **Commits**:
+> - `05d849656` ducking: add REQ-2 handle-based API requirements and tests
 
 ---
 
