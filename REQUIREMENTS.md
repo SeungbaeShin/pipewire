@@ -7,7 +7,7 @@
 
 ## Requirements
 
-### REQ-1: Custom Access Control for Recording [x]
+### REQ-1: Custom Access Control for Recording [x] _(access 브랜치)_
 
 클라이언트가 recording(capture)을 시도할 때 클라이언트 PID 기반으로 허용/거부한다.
 
@@ -57,3 +57,23 @@ PIPEWIRE_DEBUG=2 build/test/test-record-access --no-fork --filter-test=record_ac
 # stderr에 출력된 커맨드를 다른 터미널에서 실행:
 # PIPEWIRE_REMOTE=pwtest-pw-0 XDG_RUNTIME_DIR=<tmpdir> helvum
 ```
+
+---
+
+### REQ-2: Role-Based Audio Ducking — Handle API [x] _(access 브랜치)_
+
+특정 role의 스트림 볼륨을 handle 기반 API로 duck/unduck. 복수 caller의 동시 요청 충돌 규칙 포함.
+
+**세부 요구사항:** `requirements/req1.md` (단일 manager API) · `requirements/req2.md` (handle 기반 API)
+
+**구현:** `src/modules/module-role-ducking.c`
+
+**테스트:** `test/test-role-ducking.c` — 23개 전체 통과 (`meson test -C build test-role-ducking`)
+
+**커밋:**
+- `05d849656` ducking: add REQ-2 handle-based API requirements and tests
+- `b3499f58c` ducking: implement module-role-ducking with handle-based API (REQ-1 + REQ-2)
+- `5123a04c8` ducking: fix use-after-free when node destroyed before handle
+
+> **버그 수정 (`5123a04c8`):** `get_or_create_duck_ctx()`에서 기존 노드 추가 시 destroy 리스너 미등록
+> → 노드 해제 후 `apply_volume_to_all()` 호출로 use-after-free 발생 (meson `MALLOC_PERTURB_` 환경에서 크래시)
