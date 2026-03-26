@@ -62,6 +62,7 @@ enum pw_duck_state {
 
 struct impl;
 struct duck_ctx;
+static void add_node_to_ctx(struct duck_ctx *ctx, struct pw_impl_node *node);
 
 /* ------------------------------------------------------------------ */
 /* Data structures */
@@ -444,17 +445,8 @@ static struct duck_ctx *get_or_create_duck_ctx(struct impl *impl, const char *ro
 		if (!info || !info->props)
 			continue;
 		const char *r = spa_dict_lookup(info->props, PW_KEY_MEDIA_ROLE);
-		if (r && spa_streq(r, role)) {
-			struct node_data *nd;
-			nd = calloc(1, sizeof(*nd));
-			if (!nd)
-				continue;
-			nd->ctx  = ctx;
-			nd->node = node;
-			save_node_volumes(nd);
-			spa_list_append(&ctx->target_nodes, &nd->link);
-			/* node listener added later via context_global_added for new nodes */
-		}
+		if (r && spa_streq(r, role))
+			add_node_to_ctx(ctx, node);
 	}
 
 	return ctx;
