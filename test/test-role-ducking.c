@@ -79,7 +79,8 @@ struct test_node_ud {
 	struct spa_node   iface;
 	struct spa_hook_list hooks;
 
-	float     volumes[TEST_MAX_CHANNELS];
+	float     volume;                      /* scalar SPA_PROP_volume */
+	float     volumes[TEST_MAX_CHANNELS];  /* SPA_PROP_channelVolumes (kept for compat) */
 	uint32_t  n_channels;
 };
 
@@ -119,13 +120,15 @@ static int tnode_enum_params(void *object, int seq, uint32_t id,
 
 	if (id != SPA_PARAM_Props)
 		return -ENOENT;
-	if (start >= 1 || ud->n_channels == 0)
+	if (start >= 1)
 		return 0;
 
 	spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-	spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
-			SPA_POD_Array(sizeof(float), SPA_TYPE_Float,
-					ud->n_channels, ud->volumes), 0);
+	spa_pod_builder_add(&b, SPA_PROP_volume, SPA_POD_Float(ud->volume), 0);
+	if (ud->n_channels > 0)
+		spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
+				SPA_POD_Array(sizeof(float), SPA_TYPE_Float,
+						ud->n_channels, ud->volumes), 0);
 	result.param = spa_pod_builder_pop(&b, &f[0]);
 
 	spa_node_emit_result(&ud->hooks, seq, 0, SPA_RESULT_TYPE_NODE_PARAMS, &result);
@@ -145,7 +148,10 @@ static int tnode_set_param(void *object, uint32_t id, uint32_t flags,
 		return -ENOENT;
 
 	SPA_POD_OBJECT_FOREACH(obj, prop) {
-		if (prop->key == SPA_PROP_channelVolumes) {
+		if (prop->key == SPA_PROP_volume) {
+			spa_pod_get_float(&prop->value, &ud->volume);
+		}
+		else if (prop->key == SPA_PROP_channelVolumes) {
 			ud->n_channels = spa_pod_copy_array(&prop->value, SPA_TYPE_Float,
 					ud->volumes, TEST_MAX_CHANNELS);
 		}
@@ -241,6 +247,7 @@ static struct pw_impl_node *create_test_node(struct test_data *d,
 	ud = pw_impl_node_get_user_data(node);
 	memset(ud, 0, sizeof(*ud));
 	spa_hook_list_init(&ud->hooks);
+	ud->volume     = 1.0f;
 	ud->n_channels = n_channels;
 	if (n_channels > 0)
 		memcpy(ud->volumes, init_volumes, n_channels * sizeof(float));
@@ -318,8 +325,7 @@ PWTEST(role_ducking_duck_reduces_volume)
 	pwtest_int_eq(res, 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 
-	pwtest_bool_true(float_eq(ud->volumes[0], init_vols[0] * 0.2f));
-	pwtest_bool_true(float_eq(ud->volumes[1], init_vols[1] * 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -350,8 +356,7 @@ PWTEST(role_ducking_unduck_restores_volume)
 	pw_duck_handle_unduck(h, "Music", 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
 
-	pwtest_bool_true(float_eq(ud->volumes[0], init_vols[0]));
-	pwtest_bool_true(float_eq(ud->volumes[1], init_vols[1]));
+	pwtest_bool_true(float_eq(ud->volume, 1.0f));
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -416,7 +421,7 @@ PWTEST(role_ducking_ducked_lower_level_accepted)
 	res = pw_duck_handle_duck(h, "Music", 0.2f, 0);
 	pwtest_int_eq(res, 0);
 	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKED);
-	pwtest_bool_true(float_eq(ud->volumes[0], init_vols[0] * 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -447,7 +452,7 @@ PWTEST(role_ducking_ducked_higher_level_rejected)
 
 	res = pw_duck_handle_duck(h, "Music", 0.5f, 0);
 	pwtest_int_eq(res, -EBUSY);
-	pwtest_bool_true(float_eq(ud->volumes[0], 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -640,8 +645,7 @@ PWTEST(role_ducking_late_target_gets_current_level)
 	node = create_test_node(&d, "Music", init_vols, 2, &ud);
 	pwtest_ptr_notnull(node);
 
-	pwtest_bool_true(float_eq(ud->volumes[0], init_vols[0] * 0.2f));
-	pwtest_bool_true(float_eq(ud->volumes[1], init_vols[1] * 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -671,8 +675,8 @@ PWTEST(role_ducking_independent_roles)
 
 	pw_duck_handle_duck(h, "Music", 0.2f, 0);
 
-	pwtest_bool_true(float_eq(music_ud->volumes[0], 0.2f));
-	pwtest_bool_true(float_eq(game_ud->volumes[0],  1.0f));
+	pwtest_bool_true(float_eq(music_ud->volume, 0.2f));
+	pwtest_bool_true(float_eq(game_ud->volume,  1.0f));
 
 	pw_impl_node_destroy(music_node);
 	pw_impl_node_destroy(game_node);
@@ -872,7 +876,7 @@ PWTEST(role_ducking_multi_handle_more_aggressive_queued)
 	 */
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 	pwtest_int_eq(pw_duck_handle_get_state(hB, "Music"), PW_DUCK_STATE_DUCKED);
-	pwtest_bool_true(float_eq(ud->volumes[0], init_vols[0] * 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(hA);
@@ -989,18 +993,18 @@ PWTEST(role_ducking_multi_handle_unduck_recalculates_level)
 	pw_duck_handle_duck(hB, "Music", 0.5f, 0);
 
 	/* Effective level: min(0.2, 0.5) = 0.2 */
-	pwtest_bool_true(float_eq(ud->volumes[0], 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	/* A unducks: effective level should now be B's 0.5 */
 	pw_duck_handle_unduck(hA, "Music", 0);
-	pwtest_bool_true(float_eq(ud->volumes[0], 0.5f));
+	pwtest_bool_true(float_eq(ud->volume, 0.5f));
 
 	/* System still DUCKED because B holds 0.5 */
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 
 	/* B unducks: full restore */
 	pw_duck_handle_unduck(hB, "Music", 0);
-	pwtest_bool_true(float_eq(ud->volumes[0], 1.0f));
+	pwtest_bool_true(float_eq(ud->volume, 1.0f));
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
 
 	pw_impl_node_destroy(node);
@@ -1031,18 +1035,18 @@ PWTEST(role_ducking_handle_destroy_releases_duck)
 
 	pw_duck_handle_duck(hA, "Music", 0.2f, 0);
 	pw_duck_handle_duck(hB, "Music", 0.5f, 0);
-	pwtest_bool_true(float_eq(ud->volumes[0], 0.2f));
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	/* Destroy A → effective level rises to B's 0.5 */
 	pw_duck_handle_destroy(hA);
 	hA = NULL;
-	pwtest_bool_true(float_eq(ud->volumes[0], 0.5f));
+	pwtest_bool_true(float_eq(ud->volume, 0.5f));
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 
 	/* Destroy B → full restore */
 	pw_duck_handle_destroy(hB);
 	hB = NULL;
-	pwtest_bool_true(float_eq(ud->volumes[0], 1.0f));
+	pwtest_bool_true(float_eq(ud->volume, 1.0f));
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
 
 	pw_impl_node_destroy(node);

@@ -1,8 +1,8 @@
 
 subdir('pipewire')
 subdir('daemon')
-subdir('tools')
 subdir('modules')
+subdir('tools')
 subdir('examples')
 if get_option('tests').allowed()
   subdir('tests')

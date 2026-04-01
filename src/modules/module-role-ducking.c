@@ -63,6 +63,7 @@ enum pw_duck_state {
 struct impl;
 struct duck_ctx;
 static void add_node_to_ctx(struct duck_ctx *ctx, struct pw_impl_node *node);
+static void update_ctx_state(struct duck_ctx *ctx);
 
 /* ------------------------------------------------------------------ */
 /* Data structures */
@@ -73,15 +74,14 @@ struct node_data {
 	struct duck_ctx         *ctx;
 	struct pw_impl_node     *node;
 	struct spa_hook          node_listener;
-	float                    saved_volumes[MAX_CHANNELS];
-	uint32_t                 n_channels;
+	float                    saved_volume;   /* scalar SPA_PROP_volume at registration time */
 };
 
 /*
  * One entry per (handle, role) pair.
  * Simultaneously lives in two lists:
  *   handle->role_entries  (via .link)
- *   duck_ctx->active_handles or ->pending_handles  (via .ctx_link)
+ *   duck_ctx->active_handles  (via .ctx_link)
  */
 struct handle_role_entry {
 	struct spa_list          link;
@@ -95,7 +95,7 @@ struct handle_role_entry {
 	uint32_t                 requested_duration_ms;
 
 	bool                     in_active;
-	bool                     in_pending;
+	struct spa_source       *completion_timer;
 };
 
 /* Per-role ducking state */
@@ -114,7 +114,6 @@ struct duck_ctx {
 	struct spa_source       *timer;
 	struct spa_list          target_nodes;
 	struct spa_list          active_handles;  /* handle_role_entry.ctx_link */
-	struct spa_list          pending_handles; /* handle_role_entry.ctx_link */
 };
 
 struct pw_duck_handle {
@@ -148,11 +147,6 @@ static uint64_t duck_get_time_ns(void)
 	return SPA_TIMESPEC_TO_NSEC(&ts);
 }
 
-static float lerpf(float a, float b, float t)
-{
-	return a + (b - a) * t;
-}
-
 static float clampf(float v, float lo, float hi)
 {
 	return v < lo ? lo : (v > hi ? hi : v);
@@ -174,9 +168,8 @@ static int volume_read_cb(void *data, int seq, uint32_t id,
 		return 0;
 
 	SPA_POD_OBJECT_FOREACH(obj, prop) {
-		if (prop->key == SPA_PROP_channelVolumes) {
-			nd->n_channels = spa_pod_copy_array(&prop->value, SPA_TYPE_Float,
-					nd->saved_volumes, MAX_CHANNELS);
+		if (prop->key == SPA_PROP_volume) {
+			spa_pod_get_float(&prop->value, &nd->saved_volume);
 			break;
 		}
 	}
@@ -191,21 +184,28 @@ static void save_node_volumes(struct node_data *nd)
 
 static void apply_volume_to_node(struct node_data *nd, float level)
 {
-	char buf[1024];
+	char buf[256];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
 	struct spa_pod_frame f[1];
-	float scaled[MAX_CHANNELS];
-
-	if (nd->n_channels == 0)
-		return;
-
-	for (uint32_t i = 0; i < nd->n_channels; i++)
-		scaled[i] = nd->saved_volumes[i] * level;
 
 	spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-	spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
-			SPA_POD_Array(sizeof(float), SPA_TYPE_Float,
-					nd->n_channels, scaled), 0);
+	spa_pod_builder_add(&b, SPA_PROP_volume,
+			SPA_POD_Float(nd->saved_volume * level), 0);
+	pw_impl_node_set_param(nd->node, SPA_PARAM_Props, 0,
+			spa_pod_builder_pop(&b, &f[0]));
+}
+
+static void apply_volume_ramp_to_node(struct node_data *nd, float level, uint32_t duration_ms)
+{
+	char buf[256];
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+	struct spa_pod_frame f[1];
+
+	spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+	spa_pod_builder_add(&b,
+			SPA_PROP_volumeRampTime, SPA_POD_Int((int32_t)duration_ms),
+			SPA_PROP_volume, SPA_POD_Float(nd->saved_volume * level),
+			0);
 	pw_impl_node_set_param(nd->node, SPA_PARAM_Props, 0,
 			spa_pod_builder_pop(&b, &f[0]));
 }
@@ -218,27 +218,98 @@ static void apply_volume_to_all(struct duck_ctx *ctx, float level)
 	ctx->current_level = level;
 }
 
-/* effective level = min over all DUCKED (non-transitioning) active handles */
+static void apply_volume_ramp_to_all(struct duck_ctx *ctx, float level, uint32_t duration_ms)
+{
+	struct node_data *nd;
+	spa_list_for_each(nd, &ctx->target_nodes, link)
+		apply_volume_ramp_to_node(nd, level, duration_ms);
+	/* current_level is updated by ramp_complete() → apply_volume_to_all() at the end */
+}
+
+/* effective level = min over all DUCKED or DUCKING active handles */
 static float compute_effective_level(struct duck_ctx *ctx)
 {
 	struct handle_role_entry *e;
 	float min = 1.0f;
 	spa_list_for_each(e, &ctx->active_handles, ctx_link) {
-		if (e->state == PW_DUCK_STATE_DUCKED && e->requested_level < min)
+		if ((e->state == PW_DUCK_STATE_DUCKED || e->state == PW_DUCK_STATE_DUCKING)
+				&& e->requested_level < min)
 			min = e->requested_level;
 	}
 	return min;
 }
 
-/* true if there is at least one DUCKED (not transitioning) active handle */
-static bool has_ducked_handles(struct duck_ctx *ctx)
+/* true if there is at least one DUCKED or DUCKING active handle */
+static bool has_active_duck_handles(struct duck_ctx *ctx)
 {
 	struct handle_role_entry *e;
 	spa_list_for_each(e, &ctx->active_handles, ctx_link) {
-		if (e->state == PW_DUCK_STATE_DUCKED)
+		if (e->state == PW_DUCK_STATE_DUCKED || e->state == PW_DUCK_STATE_DUCKING)
 			return true;
 	}
 	return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Current ramp level interpolation */
+
+/*
+ * Returns the current interpolated ramp level.
+ * If no ramp is active (ramp_duration_ns == 0 or ramp is complete),
+ * returns current_level.
+ */
+static float get_current_ramp_level(struct duck_ctx *ctx)
+{
+	if (ctx->ramp_duration_ns == 0)
+		return ctx->current_level;
+
+	uint64_t elapsed = duck_get_time_ns() - ctx->ramp_start_ns;
+	float t = (float)elapsed / (float)ctx->ramp_duration_ns;
+	t = clampf(t, 0.0f, 1.0f);
+	return ctx->ramp_from + t * (ctx->ramp_to - ctx->ramp_from);
+}
+
+/* ------------------------------------------------------------------ */
+/* ctx state derivation */
+
+/*
+ * Derives ctx->state from the states of all entries in active_handles:
+ *   - Any DUCKING entry        → DUCKING
+ *   - Any UNDUCKING (no DUCKING) → UNDUCKING
+ *   - All DUCKED, no transitioning → DUCKED
+ *   - No active duck handles   → UNDUCKED
+ */
+static void update_ctx_state(struct duck_ctx *ctx)
+{
+	bool any_ducking   = false;
+	bool any_unducking = false;
+	bool any_ducked    = false;
+	struct handle_role_entry *e;
+
+	spa_list_for_each(e, &ctx->active_handles, ctx_link) {
+		switch (e->state) {
+		case PW_DUCK_STATE_DUCKING:
+			any_ducking = true;
+			break;
+		case PW_DUCK_STATE_UNDUCKING:
+			any_unducking = true;
+			break;
+		case PW_DUCK_STATE_DUCKED:
+			any_ducked = true;
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (any_ducking)
+		ctx->state = PW_DUCK_STATE_DUCKING;
+	else if (any_unducking)
+		ctx->state = PW_DUCK_STATE_UNDUCKING;
+	else if (any_ducked)
+		ctx->state = PW_DUCK_STATE_DUCKED;
+	else
+		ctx->state = PW_DUCK_STATE_UNDUCKED;
 }
 
 /* ------------------------------------------------------------------ */
@@ -251,6 +322,7 @@ static void stop_ramp(struct duck_ctx *ctx)
 		struct pw_loop *loop = pw_context_get_main_loop(ctx->impl->context);
 		pw_loop_update_timer(loop, ctx->timer, &zero, &zero, false);
 	}
+	ctx->ramp_duration_ns = 0;
 }
 
 static void start_ramp(struct duck_ctx *ctx, float from, float to,
@@ -268,55 +340,21 @@ static void start_ramp(struct duck_ctx *ctx, float from, float to,
 	ctx->ramp_duration_ns = (uint64_t)duration_ms * SPA_NSEC_PER_MSEC;
 
 	pw_loop_update_timer(loop, ctx->timer, &iv, &iv, false);
+	apply_volume_ramp_to_all(ctx, to, duration_ms);
 }
-
-/* Forward declaration */
-static void process_pending(struct duck_ctx *ctx);
 
 static void ramp_complete(struct duck_ctx *ctx)
 {
 	stop_ramp(ctx);
 	apply_volume_to_all(ctx, ctx->ramp_to);
-
-	if (ctx->state == PW_DUCK_STATE_DUCKING) {
-		ctx->state = PW_DUCK_STATE_DUCKED;
-
-		/* Transition all driving (DUCKING) entries to DUCKED */
-		struct handle_role_entry *e;
-		spa_list_for_each(e, &ctx->active_handles, ctx_link) {
-			if (e->state == PW_DUCK_STATE_DUCKING)
-				e->state = PW_DUCK_STATE_DUCKED;
-		}
-
-		process_pending(ctx);
-
-	} else if (ctx->state == PW_DUCK_STATE_UNDUCKING) {
-		/* Remove the UNDUCKING driver entry from active list */
-		struct handle_role_entry *e, *tmp;
-		spa_list_for_each_safe(e, tmp, &ctx->active_handles, ctx_link) {
-			if (e->state == PW_DUCK_STATE_UNDUCKING) {
-				spa_list_remove(&e->ctx_link);
-				e->in_active = false;
-				e->ctx       = NULL;
-				e->state     = PW_DUCK_STATE_UNDUCKED;
-			}
-		}
-
-		if (!has_ducked_handles(ctx)) {
-			/* Full restore */
-			apply_volume_to_all(ctx, 1.0f);
-			ctx->state = PW_DUCK_STATE_UNDUCKED;
-		} else {
-			ctx->state = PW_DUCK_STATE_DUCKED;
-		}
-	}
+	ctx->current_level = ctx->ramp_to;
 }
 
 static void ramp_timer_cb(void *data, uint64_t expirations)
 {
 	struct duck_ctx *ctx = data;
 	uint64_t elapsed;
-	float t, level;
+	float t;
 
 	(void)expirations;
 
@@ -329,70 +367,40 @@ static void ramp_timer_cb(void *data, uint64_t expirations)
 		t = clampf(t, 0.0f, 1.0f);
 	}
 
-	level = lerpf(ctx->ramp_from, ctx->ramp_to, t);
-	apply_volume_to_all(ctx, level);
-
+	/* Volume ramp is handled by audioconvert via SPA_PROP_volumeRampTime;
+	 * timer only drives current_level tracking. */
 	if (t >= 1.0f)
 		ramp_complete(ctx);
 }
 
-static void process_pending(struct duck_ctx *ctx)
+/* ------------------------------------------------------------------ */
+/* Entry completion timer helpers */
+
+static void stop_entry_timer(struct handle_role_entry *e)
 {
-	struct handle_role_entry *e, *tmp;
-	float effective, min_pending;
-
-	if (spa_list_is_empty(&ctx->pending_handles))
+	if (!e->completion_timer)
 		return;
-
-	effective = ctx->current_level;
-
-	/* Find the most aggressive (lowest) pending level */
-	min_pending = 1.0f;
-	spa_list_for_each(e, &ctx->pending_handles, ctx_link) {
-		if (e->requested_level < min_pending)
-			min_pending = e->requested_level;
-	}
-
-	/* Move all pending to active */
-	spa_list_for_each_safe(e, tmp, &ctx->pending_handles, ctx_link) {
-		spa_list_remove(&e->ctx_link);
-		e->in_pending = false;
-		spa_list_append(&ctx->active_handles, &e->ctx_link);
-		e->in_active = true;
-
-		/*
-		 * If this entry is the most aggressive, it drives the next ramp
-		 * (if level < effective).  Less aggressive ones are already satisfied.
-		 */
-		if (e->requested_level <= min_pending && min_pending < effective)
-			e->state = PW_DUCK_STATE_DUCKING;
-		else
-			e->state = PW_DUCK_STATE_DUCKED;
-	}
-
-	if (min_pending < effective) {
-		/* Need to duck further */
-		uint32_t dur = 0;
-		spa_list_for_each(e, &ctx->active_handles, ctx_link) {
-			if (e->state == PW_DUCK_STATE_DUCKING) {
-				dur = e->requested_duration_ms;
-				break;
-			}
-		}
-
-		ctx->ramp_to  = min_pending;
-		ctx->state    = PW_DUCK_STATE_DUCKING;
-
-		if (dur == 0) {
-			apply_volume_to_all(ctx, min_pending);
-			ctx->state = PW_DUCK_STATE_DUCKED;
-			spa_list_for_each(e, &ctx->active_handles, ctx_link)
-				e->state = PW_DUCK_STATE_DUCKED;
-		} else {
-			start_ramp(ctx, effective, min_pending, dur);
-		}
-	}
+	struct pw_loop *loop = pw_context_get_main_loop(
+			e->handle->mgr->impl->context);
+	struct timespec zero = { 0, 0 };
+	pw_loop_update_timer(loop, e->completion_timer, &zero, &zero, false);
 }
+
+static void start_entry_timer(struct handle_role_entry *e, uint32_t duration_ms)
+{
+	struct pw_loop *loop = pw_context_get_main_loop(
+			e->handle->mgr->impl->context);
+	struct timespec val = {
+		.tv_sec  = duration_ms / 1000,
+		.tv_nsec = (uint64_t)(duration_ms % 1000) * SPA_NSEC_PER_MSEC,
+	};
+	struct timespec zero = { 0, 0 };
+	/* one-shot: interval = zero */
+	pw_loop_update_timer(loop, e->completion_timer, &val, &zero, false);
+}
+
+/* Forward declaration for timer callback */
+static void entry_completion_timer_cb(void *data, uint64_t expirations);
 
 /* ------------------------------------------------------------------ */
 /* duck_ctx management */
@@ -423,7 +431,6 @@ static struct duck_ctx *get_or_create_duck_ctx(struct impl *impl, const char *ro
 	ctx->current_level = 1.0f;
 	spa_list_init(&ctx->target_nodes);
 	spa_list_init(&ctx->active_handles);
-	spa_list_init(&ctx->pending_handles);
 
 	struct pw_loop *loop = pw_context_get_main_loop(impl->context);
 	ctx->timer = pw_loop_add_timer(loop, ramp_timer_cb, ctx);
@@ -496,8 +503,9 @@ static void add_node_to_ctx(struct duck_ctx *ctx, struct pw_impl_node *node)
 	if (!nd)
 		return;
 
-	nd->ctx  = ctx;
-	nd->node = node;
+	nd->ctx          = ctx;
+	nd->node         = node;
+	nd->saved_volume = 1.0f;   /* default; overwritten by save_node_volumes */
 	save_node_volumes(nd);
 	spa_list_append(&ctx->target_nodes, &nd->link);
 
@@ -582,15 +590,25 @@ static struct handle_role_entry *get_or_create_entry(struct pw_duck_handle *hand
 	e->state       = PW_DUCK_STATE_UNDUCKED;
 	spa_list_init(&e->ctx_link);
 	spa_list_append(&handle->role_entries, &e->link);
+
+	/* Create the per-entry completion timer */
+	struct pw_loop *loop = pw_context_get_main_loop(handle->mgr->impl->context);
+	e->completion_timer = pw_loop_add_timer(loop, entry_completion_timer_cb, e);
+	if (!e->completion_timer) {
+		spa_list_remove(&e->link);
+		free(e->target_role);
+		free(e);
+		return NULL;
+	}
+
 	return e;
 }
 
 static void entry_detach(struct handle_role_entry *e)
 {
-	if (e->in_active || e->in_pending) {
+	if (e->in_active) {
 		spa_list_remove(&e->ctx_link);
-		e->in_active  = false;
-		e->in_pending = false;
+		e->in_active = false;
 	}
 	e->ctx = NULL;
 }
@@ -603,12 +621,43 @@ static void entry_attach_active(struct handle_role_entry *e, struct duck_ctx *ct
 	e->in_active = true;
 }
 
-static void entry_attach_pending(struct handle_role_entry *e, struct duck_ctx *ctx)
+/* ------------------------------------------------------------------ */
+/* Entry completion timer callback */
+
+static void entry_completion_timer_cb(void *data, uint64_t expirations)
 {
-	entry_detach(e);
-	e->ctx = ctx;
-	spa_list_append(&ctx->pending_handles, &e->ctx_link);
-	e->in_pending = true;
+	struct handle_role_entry *e = data;
+	struct duck_ctx *ctx = e->ctx;
+
+	(void)expirations;
+
+	if (!ctx)
+		return;
+
+	if (e->state == PW_DUCK_STATE_DUCKING) {
+		/* DUCKING → DUCKED */
+		e->state = PW_DUCK_STATE_DUCKED;
+		update_ctx_state(ctx);
+
+	} else if (e->state == PW_DUCK_STATE_UNDUCKING) {
+		/* UNDUCKING complete: detach entry, recompute effective level */
+		struct impl *impl = ctx->impl;
+		float effective;
+		bool no_more;
+
+		entry_detach(e);
+		e->state = PW_DUCK_STATE_UNDUCKED;
+
+		effective = compute_effective_level(ctx);
+		no_more   = !has_active_duck_handles(ctx);
+
+		float target = no_more ? 1.0f : effective;
+		apply_volume_to_all(ctx, target);
+		ctx->current_level = target;
+
+		update_ctx_state(ctx);
+		(void)impl;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -620,6 +669,7 @@ static void module_destroy(void *data)
 	struct duck_ctx *ctx, *ctx_tmp;
 	struct pw_duck_handle *h, *h_tmp;
 	struct handle_role_entry *e, *e_tmp;
+	struct pw_loop *loop = pw_context_get_main_loop(impl->context);
 
 	spa_hook_remove(&impl->context_listener);
 	spa_hook_remove(&impl->module_listener);
@@ -630,6 +680,11 @@ static void module_destroy(void *data)
 	spa_list_for_each_safe(h, h_tmp, &impl->handles, link) {
 		spa_list_for_each_safe(e, e_tmp, &h->role_entries, link) {
 			/* entry may already have been detached from ctx during duck_ctx_destroy */
+			stop_entry_timer(e);
+			if (e->completion_timer) {
+				pw_loop_destroy_source(loop, e->completion_timer);
+				e->completion_timer = NULL;
+			}
 			spa_list_remove(&e->link);
 			free(e->target_role);
 			free(e);
@@ -732,22 +787,23 @@ static void handle_release_all(struct pw_duck_handle *handle)
 	spa_list_for_each(e, &handle->role_entries, link) {
 		struct duck_ctx *ctx = e->ctx;
 
+		stop_entry_timer(e);
+
 		if (!ctx || !e->in_active)
 			continue;
 
 		entry_detach(e);
 		e->state = PW_DUCK_STATE_UNDUCKED;
 
-		if (!has_ducked_handles(ctx)) {
+		if (!has_active_duck_handles(ctx)) {
 			stop_ramp(ctx);
 			apply_volume_to_all(ctx, 1.0f);
 			ctx->state = PW_DUCK_STATE_UNDUCKED;
 		} else {
 			float new_eff = compute_effective_level(ctx);
-			if (new_eff > ctx->current_level) {
+			if (new_eff > ctx->current_level)
 				apply_volume_to_all(ctx, new_eff);
-			}
-			ctx->state = PW_DUCK_STATE_DUCKED;
+			update_ctx_state(ctx);
 		}
 	}
 }
@@ -756,10 +812,16 @@ SPA_EXPORT
 void pw_duck_handle_destroy(struct pw_duck_handle *handle)
 {
 	struct handle_role_entry *e, *tmp;
+	struct pw_loop *loop = pw_context_get_main_loop(handle->mgr->impl->context);
 
 	handle_release_all(handle);
 
 	spa_list_for_each_safe(e, tmp, &handle->role_entries, link) {
+		stop_entry_timer(e);
+		if (e->completion_timer) {
+			pw_loop_destroy_source(loop, e->completion_timer);
+			e->completion_timer = NULL;
+		}
 		entry_detach(e);
 		spa_list_remove(&e->link);
 		free(e->target_role);
@@ -777,104 +839,93 @@ int pw_duck_handle_duck(struct pw_duck_handle *handle,
 	struct impl *impl = handle->mgr->impl;
 	struct handle_role_entry *e;
 	struct duck_ctx *ctx;
+	float from, effective;
 
-	/* Validate */
+	bool was_unducking = false;
+
+	/* 1. Validate */
 	if (level < 0.0f || level > 1.0f)
 		return -EINVAL;
 	if (duration_ms > MAX_DURATION_MS)
 		return -EINVAL;
 
+	/* 2. Get or create entry */
 	e = get_or_create_entry(handle, target_role);
 	if (!e)
 		return -ENOMEM;
 
-	/* REQ-2-2: reject if this handle is mid-DUCKING ramp */
+	/* 3. REQ-2-2: reject if this handle is mid-DUCKING ramp */
 	if (e->state == PW_DUCK_STATE_DUCKING)
 		return -EBUSY;
 
+	/* 4. Handle UNDUCKING case for this entry */
+	if (e->state == PW_DUCK_STATE_UNDUCKING) {
+		ctx = e->ctx;
+		from = get_current_ramp_level(ctx);
+		/* Only accept if the new level is more aggressive than current */
+		if (level >= from)
+			return -EBUSY;
+		/* Interrupt unduck: stop timer, detach */
+		stop_entry_timer(e);
+		entry_detach(e);
+		e->state = PW_DUCK_STATE_UNDUCKED;
+		was_unducking = true;
+		/* fall through to normal duck logic */
+	}
+
+	/* 5. Get or create duck_ctx */
 	ctx = get_or_create_duck_ctx(impl, target_role);
 	if (!ctx)
 		return -ENOMEM;
 
-	/* Handle UNDUCKING cases */
-	if (ctx->state == PW_DUCK_STATE_UNDUCKING) {
-		if (e->state == PW_DUCK_STATE_UNDUCKING) {
-			/*
-			 * Same handle interrupting its own unduck (REQ-1):
-			 * accept only if the new level is more aggressive than current.
-			 */
-			if (level >= ctx->current_level)
-				return -EBUSY;
+	/* REQ-2-4: reject duck from different handle while system is UNDUCKING */
+	if (ctx->state == PW_DUCK_STATE_UNDUCKING && !was_unducking)
+		return -EBUSY;
 
-			/* Interrupt unduck: stop ramp, detach as unducking */
-			stop_ramp(ctx);
-			entry_detach(e);
-			e->state = PW_DUCK_STATE_UNDUCKED;
-			ctx->state = PW_DUCK_STATE_DUCKED; /* will be updated below */
-			/* fall through to normal duck logic */
-		} else {
-			/* REQ-2-4: different handle → reject */
+	/* 6. If same entry is already DUCKED, check aggressiveness */
+	if (e->in_active && e->state == PW_DUCK_STATE_DUCKED) {
+		if (level >= e->requested_level)
 			return -EBUSY;
-		}
+		/* More aggressive: detach and re-duck below */
+		stop_entry_timer(e);
+		entry_detach(e);
+		e->state = PW_DUCK_STATE_UNDUCKED;
 	}
 
-	/* Handle DUCKING cases */
-	if (ctx->state == PW_DUCK_STATE_DUCKING) {
-		if (level >= ctx->ramp_to) {
-			/* REQ-2-3-1: already covered, noop */
-			e->requested_level       = level;
-			e->requested_duration_ms = duration_ms;
-			e->state                 = PW_DUCK_STATE_DUCKED;
-			entry_attach_active(e, ctx);
-		} else {
-			/* REQ-2-3-2: more aggressive → queue */
-			e->requested_level       = level;
-			e->requested_duration_ms = duration_ms;
-			e->state                 = PW_DUCK_STATE_UNDUCKED;
-			entry_attach_pending(e, ctx);
-		}
-		return 0;
-	}
+	/* 7. Get current ramp level as ramp_from */
+	from = get_current_ramp_level(ctx);
 
-	/* DUCKED: check whether this is a same-handle update or a new handle */
-	if (ctx->state == PW_DUCK_STATE_DUCKED) {
-		if (e->in_active) {
-			/*
-			 * Same handle already holds a duck for this role.
-			 * Only accept if the new level is strictly more aggressive.
-			 */
-			if (level >= e->requested_level)
-				return -EBUSY;
-			/* More aggressive: fall through to re-apply */
-		} else {
-			/* New handle entering while system is already DUCKED */
-			if (level >= ctx->current_level) {
-				/* Already at equal or lower level: noop */
-				e->requested_level       = level;
-				e->requested_duration_ms = duration_ms;
-				e->state                 = PW_DUCK_STATE_DUCKED;
-				entry_attach_active(e, ctx);
-				return 0;
-			}
-			/* More aggressive: fall through to duck */
-		}
-	}
-
-	/* Need to duck (lower the volume) */
+	/* 8. Record request */
 	e->requested_level       = level;
 	e->requested_duration_ms = duration_ms;
+
+	e->state = (duration_ms == 0) ? PW_DUCK_STATE_DUCKED : PW_DUCK_STATE_DUCKING;
+
+	/* 9. Attach to active */
 	entry_attach_active(e, ctx);
 
+	/* 10. Compute effective level (min over all DUCKED/DUCKING entries) */
+	effective = compute_effective_level(ctx);
+
+	/* 11. Apply */
 	if (duration_ms == 0) {
-		apply_volume_to_all(ctx, level);
-		ctx->ramp_to = level;
-		ctx->state   = PW_DUCK_STATE_DUCKED;
-		e->state     = PW_DUCK_STATE_DUCKED;
+		stop_ramp(ctx);
+		apply_volume_to_all(ctx, effective);
+		ctx->current_level = effective;
+		update_ctx_state(ctx);
 	} else {
-		ctx->ramp_to = level;
-		ctx->state   = PW_DUCK_STATE_DUCKING;
-		e->state     = PW_DUCK_STATE_DUCKING;
-		start_ramp(ctx, ctx->current_level, level, duration_ms);
+		start_entry_timer(e, duration_ms);
+		if (effective < from) {
+			stop_ramp(ctx);
+			start_ramp(ctx, from, effective, duration_ms);
+		} else if (ctx->state == PW_DUCK_STATE_UNDUCKING) {
+			/* If we were unducking and this new entry interrupted it but its target is higher
+			 * than current from, we should still ramp to the new effective, or if duration > 0,
+			 * we can ramp from `from` to `effective`. */
+			stop_ramp(ctx);
+			start_ramp(ctx, from, effective, duration_ms);
+		}
+		update_ctx_state(ctx);
 	}
 
 	return 0;
@@ -887,46 +938,62 @@ int pw_duck_handle_unduck(struct pw_duck_handle *handle,
 	struct impl *impl = handle->mgr->impl;
 	struct handle_role_entry *e;
 	struct duck_ctx *ctx;
+	float from, effective, target;
+	bool no_more;
 
+	/* 1. Validate */
 	if (duration_ms > MAX_DURATION_MS)
 		return -EINVAL;
 
+	/* 2. Find ctx */
 	ctx = find_duck_ctx(impl, target_role);
 
 	/* REQ-2-4: reject unduck if system is DUCKING */
 	if (ctx && ctx->state == PW_DUCK_STATE_DUCKING)
 		return -EBUSY;
 
+	/* 3. Find entry */
 	e = find_entry(handle, target_role);
 
-	/* REQ-2-2: reject if this handle is mid-ramp */
+	/* 4. Reject if entry is transitioning */
 	if (e && (e->state == PW_DUCK_STATE_DUCKING ||
 	          e->state == PW_DUCK_STATE_UNDUCKING))
 		return -EBUSY;
 
-	if (!e || !ctx || !e->in_active)
-		return 0;  /* nothing to undo */
+	/* 5. (Old REQ-2-4 check for ctx->state == DUCKING is removed) */
 
-	/* Remove this handle's duck contribution */
+	/* 6. Nothing to undo */
+	if (!e || !ctx || !e->in_active)
+		return 0;
+
+	/* 7. Get current ramp level */
+	from = get_current_ramp_level(ctx);
+
+	/* 8. Detach entry */
+	stop_entry_timer(e);
 	entry_detach(e);
 	e->state = PW_DUCK_STATE_UNDUCKED;
 
-	float new_eff = compute_effective_level(ctx);
-	bool no_more   = !has_ducked_handles(ctx);
+	/* 9. Recompute effective level */
+	effective = compute_effective_level(ctx);
+	no_more   = !has_active_duck_handles(ctx);
 
-	float target = no_more ? 1.0f : new_eff;
+	/* 10. Determine target volume */
+	target = no_more ? 1.0f : effective;
 
+	/* 11. Apply */
 	if (duration_ms == 0) {
 		stop_ramp(ctx);
 		apply_volume_to_all(ctx, target);
-		ctx->state = no_more ? PW_DUCK_STATE_UNDUCKED : PW_DUCK_STATE_DUCKED;
+		ctx->current_level = target;
+		update_ctx_state(ctx);
 	} else {
-		/* Use the entry as an UNDUCKING driver to track state */
 		e->state = PW_DUCK_STATE_UNDUCKING;
 		entry_attach_active(e, ctx);
-		ctx->ramp_to = target;
-		ctx->state   = PW_DUCK_STATE_UNDUCKING;
-		start_ramp(ctx, ctx->current_level, target, duration_ms);
+		start_entry_timer(e, duration_ms);
+		stop_ramp(ctx);
+		start_ramp(ctx, from, target, duration_ms);
+		update_ctx_state(ctx);
 	}
 
 	return 0;

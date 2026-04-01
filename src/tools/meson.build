@@ -19,6 +19,20 @@ foreach t : tools_sources
   )
 endforeach
 
+executable('pw-duck-demo',
+  'pw-duck-demo.c',
+  install: false,
+  dependencies : [pipewire_dep, mathlib],
+  link_with : [pipewire_module_role_ducking],
+)
+
+executable('pw-duck-waveform',
+  'pw-duck-waveform.c',
+  install: false,
+  dependencies : [pipewire_dep, mathlib],
+  link_with : [pipewire_module_role_ducking],
+)
+
 executable('pw-cli',
   'pw-cli.c',
   install: true,
