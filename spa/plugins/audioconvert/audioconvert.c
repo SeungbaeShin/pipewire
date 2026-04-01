@@ -1626,6 +1626,33 @@ static float get_volume_at_scale(struct volume_ramp_params *vrp, float value)
 	return 0.0;
 }
 
+static float get_current_ramp_volume(struct impl *this)
+{
+	const struct spa_pod_sequence_body *body;
+	uint32_t size;
+	struct spa_pod_control *c;
+	float vol = this->props.prev_volume;
+
+	if (!this->vol_ramp_sequence)
+		return vol;
+
+	body = &this->vol_ramp_sequence->body;
+	size = SPA_POD_BODY_SIZE(this->vol_ramp_sequence);
+
+	SPA_POD_SEQUENCE_BODY_FOREACH(body, size, c) {
+		const struct spa_pod_prop *prop;
+		if (c->offset > this->vol_ramp_offset)
+			break;
+		if (c->type != SPA_CONTROL_Properties)
+			continue;
+		prop = spa_pod_find_prop((const struct spa_pod *)&c->value,
+				NULL, SPA_PROP_volume);
+		if (prop)
+			spa_pod_get_float(&prop->value, &vol);
+	}
+	return vol;
+}
+
 static struct spa_pod *generate_ramp_seq(struct impl *this, struct volume_ramp_params *vrp,
 		void *buffer, size_t size)
 {
@@ -1690,6 +1717,7 @@ static int apply_props(struct impl *this, const struct spa_pod *param)
 	bool have_soft_volume = false;
 	int changed = 0;
 	int vol_ramp_params_changed = 0;
+	bool ramp_interrupted = false;
 	struct volume_ramp_params vrp;
 	uint32_t n;
 	int32_t value;
@@ -1716,10 +1744,16 @@ static int apply_props(struct impl *this, const struct spa_pod *param)
 			}
 			break;
 		case SPA_PROP_volumeRampSamples:
-			if (this->vol_ramp_sequence) {
-				spa_log_error(this->log, "%p volume ramp sequence is being "
-						"applied try again", this);
-				break;
+			if (this->vol_ramp_sequence && !ramp_interrupted) {
+				spa_log_info(this->log, "%p: interrupting active volume ramp at offset %u",
+						this, this->vol_ramp_offset);
+				p->prev_volume = get_current_ramp_volume(this);
+				void *old_data = this->vol_ramp_sequence_data;
+				this->vol_ramp_sequence = NULL;
+				this->vol_ramp_sequence_data = NULL;
+				this->vol_ramp_offset = 0;
+				free(old_data);
+				ramp_interrupted = true;
 			}
 
 			if (spa_pod_get_int(&prop->value, &value) == 0 && value) {
@@ -1729,10 +1763,16 @@ static int apply_props(struct impl *this, const struct spa_pod *param)
 			}
 			break;
 		case SPA_PROP_volumeRampStepSamples:
-			if (this->vol_ramp_sequence) {
-				spa_log_error(this->log, "%p volume ramp sequence is being "
-						"applied try again", this);
-				break;
+			if (this->vol_ramp_sequence && !ramp_interrupted) {
+				spa_log_info(this->log, "%p: interrupting active volume ramp at offset %u",
+						this, this->vol_ramp_offset);
+				p->prev_volume = get_current_ramp_volume(this);
+				void *old_data = this->vol_ramp_sequence_data;
+				this->vol_ramp_sequence = NULL;
+				this->vol_ramp_sequence_data = NULL;
+				this->vol_ramp_offset = 0;
+				free(old_data);
+				ramp_interrupted = true;
 			}
 
 			if (spa_pod_get_int(&prop->value, &value) == 0 && value) {
@@ -1742,10 +1782,16 @@ static int apply_props(struct impl *this, const struct spa_pod *param)
 			}
 			break;
 		case SPA_PROP_volumeRampTime:
-			if (this->vol_ramp_sequence) {
-				spa_log_error(this->log, "%p volume ramp sequence is being "
-						"applied try again", this);
-				break;
+			if (this->vol_ramp_sequence && !ramp_interrupted) {
+				spa_log_info(this->log, "%p: interrupting active volume ramp at offset %u",
+						this, this->vol_ramp_offset);
+				p->prev_volume = get_current_ramp_volume(this);
+				void *old_data = this->vol_ramp_sequence_data;
+				this->vol_ramp_sequence = NULL;
+				this->vol_ramp_sequence_data = NULL;
+				this->vol_ramp_offset = 0;
+				free(old_data);
+				ramp_interrupted = true;
 			}
 
 			if (spa_pod_get_int(&prop->value, &value) == 0 && value) {
@@ -1755,10 +1801,16 @@ static int apply_props(struct impl *this, const struct spa_pod *param)
 			}
 			break;
 		case SPA_PROP_volumeRampStepTime:
-			if (this->vol_ramp_sequence) {
-				spa_log_error(this->log, "%p volume ramp sequence is being "
-						"applied try again", this);
-				break;
+			if (this->vol_ramp_sequence && !ramp_interrupted) {
+				spa_log_info(this->log, "%p: interrupting active volume ramp at offset %u",
+						this, this->vol_ramp_offset);
+				p->prev_volume = get_current_ramp_volume(this);
+				void *old_data = this->vol_ramp_sequence_data;
+				this->vol_ramp_sequence = NULL;
+				this->vol_ramp_sequence_data = NULL;
+				this->vol_ramp_offset = 0;
+				free(old_data);
+				ramp_interrupted = true;
 			}
 
 			if (spa_pod_get_int(&prop->value, &value) == 0 && value) {
@@ -1767,10 +1819,16 @@ static int apply_props(struct impl *this, const struct spa_pod *param)
 			}
 			break;
 		case SPA_PROP_volumeRampScale:
-			if (this->vol_ramp_sequence) {
-				spa_log_error(this->log, "%p volume ramp sequence is being "
-						"applied try again", this);
-				break;
+			if (this->vol_ramp_sequence && !ramp_interrupted) {
+				spa_log_info(this->log, "%p: interrupting active volume ramp at offset %u",
+						this, this->vol_ramp_offset);
+				p->prev_volume = get_current_ramp_volume(this);
+				void *old_data = this->vol_ramp_sequence_data;
+				this->vol_ramp_sequence = NULL;
+				this->vol_ramp_sequence_data = NULL;
+				this->vol_ramp_offset = 0;
+				free(old_data);
+				ramp_interrupted = true;
 			}
 
 			if (spa_pod_get_id(&prop->value, &id) == 0 && id) {
