@@ -33,6 +33,13 @@ executable('pw-duck-waveform',
   link_with : [pipewire_module_role_ducking],
 )
 
+executable('pw-duck-interactive',
+  'pw-duck-interactive.c',
+  install: false,
+  dependencies : [pipewire_dep, mathlib],
+  link_with : [pipewire_module_role_ducking],
+)
+
 executable('pw-cli',
   'pw-cli.c',
   install: true,

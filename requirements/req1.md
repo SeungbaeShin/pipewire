@@ -122,6 +122,13 @@ struct impl {
 
 ---
 
+## Volume Implementation Detail
+
+- 배열 기반 `SPA_PROP_channelVolumes`를 직접 연산하는 대신, PipeWire의 `audioconvert` 안정성을 활용하여 스칼라 기반 `SPA_PROP_volume` 및 내장 램프 파라미터 `SPA_PROP_volumeRampTime`을 사용하도록 전환되었습니다.
+- `duration_ms == 0`인 즉각 전환(Immediate duck/unduck) 요청 시, 기존 진행 중이던 ramp를 완전히 중지(stop_ramp)하고 목표 볼륨을 즉각 노드 파라미터로 반영하는 로직이 적용되었습니다.
+
+---
+
 ## 빌드
 
 ```meson

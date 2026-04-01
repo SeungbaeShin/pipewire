@@ -77,3 +77,9 @@ PIPEWIRE_DEBUG=2 build/test/test-record-access --no-fork --filter-test=record_ac
 
 > **버그 수정 (`5123a04c8`):** `get_or_create_duck_ctx()`에서 기존 노드 추가 시 destroy 리스너 미등록
 > → 노드 해제 후 `apply_volume_to_all()` 호출로 use-after-free 발생 (meson `MALLOC_PERTURB_` 환경에서 크래시)
+> 
+> **버그 수정 (PR #7 / 대화형 앱 추가):** 
+> - 즉각적인(duration=0) Ducking 시 램프 정지를 하지 않아 목표 볼륨이 덮어써지지 않는 문제 해결
+> - Unducking 도중 자신을 멈추고 새 Ducking 요청 시 REQ-2-4가 잘못 발동되는 논리적 오류 수정
+> - `SPA_PROP_volumeRampTime` 등 스칼라 기반 Properties로 볼륨 방식 전환
+> - 사용자가 소리를 시연하고 테스트 가능한 인터랙티브 샘플 앱(`src/tools/pw-duck-interactive.c`) 신규 구현

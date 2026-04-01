@@ -204,6 +204,7 @@ static void apply_volume_ramp_to_node(struct node_data *nd, float level, uint32_
 	spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
 	spa_pod_builder_add(&b,
 			SPA_PROP_volumeRampTime, SPA_POD_Int((int32_t)duration_ms),
+			SPA_PROP_volumeRampStepSamples, SPA_POD_Int(1),
 			SPA_PROP_volume, SPA_POD_Float(nd->saved_volume * level),
 			0);
 	pw_impl_node_set_param(nd->node, SPA_PARAM_Props, 0,
@@ -761,6 +762,16 @@ enum pw_duck_state pw_duck_manager_get_state(struct pw_duck_manager *mgr,
 	if (!ctx)
 		return PW_DUCK_STATE_UNDUCKED;
 	return ctx->state;
+}
+
+SPA_EXPORT
+float pw_duck_manager_get_level(struct pw_duck_manager *mgr,
+		const char *target_role)
+{
+	struct duck_ctx *ctx = find_duck_ctx(mgr->impl, target_role);
+	if (!ctx)
+		return 1.0f;
+	return get_current_ramp_level(ctx);
 }
 
 SPA_EXPORT

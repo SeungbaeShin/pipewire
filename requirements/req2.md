@@ -86,9 +86,10 @@ Handle이 UNDUCKING 중 → 해당 handle에서 duck/unduck 요청 → -EBUSY
 | 시스템 상태       | 새 요청   | 결과         |
 |------------------|-----------|--------------|
 | DUCKING 진행 중  | unduck    | **REJECT** (-EBUSY) |
-| UNDUCKING 진행 중 | duck      | **REJECT** (-EBUSY) |
+| UNDUCKING 진행 중 | duck      | **REJECT** (-EBUSY) (예외: 자신을 취소하는 동일 처리일 때는 즉각 방향을 바꿈) |
 
 > "진행 중"은 어떤 handle이든 DUCKING/UNDUCKING 상태이면 해당됨.
+> **버그 수정 (PR #7)**: 다중 핸들에서 특정 `handle` 스스로가 Unducking을 진행 중일 때는 자신의 예전 상태(`was_unducking`)를 추적하여 REQ-2-4 거부를 우회해 올바르게 방향(`Ducking`)을 뒤집고 목표를 향할 수 있도록 버그 수정을 완료했습니다. 
 
 ---
 

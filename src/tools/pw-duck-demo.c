@@ -63,6 +63,26 @@ struct data {
 	int                     phase;
 
 	float                   accumulator;
+	struct pw_impl_node    *dummy_node;
+};
+
+struct tnode_data {
+	struct spa_node iface;
+	struct pw_stream *stream;
+};
+
+static int tnode_set_param(void *object, uint32_t id, uint32_t flags, const struct spa_pod *param)
+{
+	struct tnode_data *td = object;
+	if (td->stream) {
+		pw_stream_set_param(td->stream, id, param);
+	}
+	return 0;
+}
+
+static const struct spa_node_methods tnode_methods = {
+	SPA_VERSION_NODE_METHODS,
+	.set_param = tnode_set_param,
 };
 
 static void fill_f32(struct data *d, float *dst, int n_frames)
@@ -228,6 +248,19 @@ int main(int argc, char *argv[])
 			PW_STREAM_FLAG_RT_PROCESS,
 			params, n_params);
 
+	data.dummy_node = pw_context_create_node(data.context,
+			pw_properties_new(PW_KEY_MEDIA_ROLE, "Music", NULL),
+			sizeof(struct tnode_data));
+	if (data.dummy_node) {
+		struct tnode_data *td = pw_impl_node_get_user_data(data.dummy_node);
+		td->stream = data.stream;
+		td->iface.iface = SPA_INTERFACE_INIT(
+			SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE,
+			&tnode_methods, td);
+		pw_impl_node_set_implementation(data.dummy_node, &td->iface);
+		pw_impl_node_register(data.dummy_node, NULL);
+	}
+
 	data.timer = pw_loop_add_timer(pw_main_loop_get_loop(data.loop), on_timer, &data);
 	schedule_timer(&data, 2); /* duck at t=2s */
 
@@ -239,6 +272,8 @@ int main(int argc, char *argv[])
 	pw_main_loop_run(data.loop);
 
 done:
+	if (data.dummy_node)
+		pw_impl_node_destroy(data.dummy_node);
 	if (data.handle)
 		pw_duck_handle_destroy(data.handle);
 	if (data.stream)
