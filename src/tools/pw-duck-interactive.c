@@ -16,8 +16,10 @@
 
 #include <stdio.h>
 #include <errno.h>
+#include <getopt.h>
 #include <math.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <termios.h>
@@ -80,6 +82,21 @@ struct data {
 	int                     sync_seq;
 
 	enum pw_duck_state      prev_state;
+	float                   prev_level;
+
+	bool                    h1_duck_active;
+	bool                    h1_unduck_requested;
+	bool                    h2_duck_active;
+	bool                    h2_unduck_requested;
+	bool                    prev_h1_duck_active;
+	bool                    prev_h2_duck_active;
+
+	/* configurable via command-line options */
+	float                   h1_level;
+	uint32_t                h1_duration_ms;
+	float                   h2_level;
+	uint32_t                h2_duration_ms;
+	uint32_t                interval_ms;
 
 	struct termios          orig_termios;
 	bool                    termios_set;
@@ -121,21 +138,55 @@ static void draw_timer_cb(void *userdata, uint64_t expirations)
 	float level = pw_duck_manager_get_level(data->mgr, "Music");
 	enum pw_duck_state state = pw_duck_manager_get_state(data->mgr, "Music");
 	int bars = (int)(level * 40.0f);
-	
+
 	(void)expirations;
 
 	if (state != data->prev_state) {
-		if (state == PW_DUCK_STATE_DUCKED)
-			printf("\r\033[K>> Ducking ramp completed!\n\r");
-		else if (state == PW_DUCK_STATE_UNDUCKED)
-			printf("\r\033[K>> Unducking ramp completed!\n\r");
+		char h1 = data->h1_duck_active ? '#' : ' ';
+		char h2 = data->h2_duck_active ? '*' : ' ';
+		if (state == PW_DUCK_STATE_DUCKING)
+			printf(">> H1[%c] H2[%c] Ducking ramp started...\n", h1, h2);
+		else if (state == PW_DUCK_STATE_UNDUCKING)
+			printf(">> H1[%c] H2[%c] Unducking ramp started...\n", h1, h2);
+		else if (state == PW_DUCK_STATE_DUCKED) {
+			if (data->prev_state == PW_DUCK_STATE_UNDUCKING) {
+				printf(">> H1[%c] H2[%c] Unducking ramp completed! (still ducked by another handle)\n", h1, h2);
+				if (data->h1_unduck_requested) { data->h1_duck_active = false; data->h1_unduck_requested = false; }
+				if (data->h2_unduck_requested) { data->h2_duck_active = false; data->h2_unduck_requested = false; }
+			} else
+				printf(">> H1[%c] H2[%c] Ducking ramp completed!\n", h1, h2);
+		} else if (state == PW_DUCK_STATE_UNDUCKED) {
+			printf(">> H1[%c] H2[%c] Unducking ramp completed!\n", h1, h2);
+			data->h1_duck_active = false; data->h1_unduck_requested = false;
+			data->h2_duck_active = false; data->h2_unduck_requested = false;
+		}
 		data->prev_state = state;
 	}
-	
-	printf("\r\033[K Volume: [");
-	for (int i = 0; i < 40; i++) putchar(i < bars ? '#' : ' ');
-	printf("] %3.0f%%  (Press 'd','D' to duck, 'u','U' to unduck, 'q' to quit) ", level * 100.0f);
-	fflush(stdout);
+
+	bool active_changed = (data->h1_duck_active != data->prev_h1_duck_active ||
+	                       data->h2_duck_active != data->prev_h2_duck_active);
+	if (level != data->prev_level || active_changed) {
+		data->prev_level = level;
+		data->prev_h1_duck_active = data->h1_duck_active;
+		data->prev_h2_duck_active = data->h2_duck_active;
+		bool idle = !data->h1_duck_active && !data->h2_duck_active;
+		char h1 = data->h1_duck_active ? '#' : ' ';
+		char h2 = data->h2_duck_active ? '*' : ' ';
+		char fill_ch;
+		if (idle)
+			fill_ch = '-';
+		else if (data->h1_duck_active && data->h2_duck_active)
+			fill_ch = (data->h2_level <= data->h1_level) ? '*' : '#';
+		else if (data->h2_duck_active)
+			fill_ch = '*';
+		else
+			fill_ch = '#';
+		printf(" H1[%c] H2[%c]  Volume: [", h1, h2);
+		for (int i = 0; i < 40; i++)
+			putchar(i < bars ? fill_ch : ' ');
+		printf("] %5.1f%%\n", level * 100.0f);
+		fflush(stdout);
+	}
 }
 
 static void fill_f32(struct data *d, float *dst, int n_frames)
@@ -194,24 +245,56 @@ static void on_stdin_event(void *userdata, int fd, uint32_t mask)
 	if (mask & SPA_IO_IN) {
 		if (read(fd, &ch, 1) > 0) {
 			if (ch == 'q' || ch == 'Q' || ch == 27) {
-				printf("\r\n\r\n>> Quit requested. Exiting...\r\n");
+				printf(">> Quit requested. Exiting...\n");
 				pw_main_loop_quit(data->loop);
 			} else if (ch == 'd') {
-				int res = pw_duck_handle_duck(data->handle, "Music", 0.2f, 1000);
+				int res = pw_duck_handle_duck(data->handle, "Music",
+						data->h1_level, data->h1_duration_ms);
 				if (res < 0)
-					printf("\r\n>> [Handle 1] Duck rejected: %s            \n\r", strerror(-res));
+					printf(">> H1[#] Duck rejected: %s\n", strerror(-res));
+				else {
+					data->h1_duck_active = true;
+					printf(">> H1[#] Ducking started (target: %.0f%%, ramp: %ums)\n",
+						data->h1_level * 100.0f, data->h1_duration_ms);
+				}
 			} else if (ch == 'u') {
-				int res = pw_duck_handle_unduck(data->handle, "Music", 1000);
-				if (res < 0)
-					printf("\r\n>> [Handle 1] Unduck rejected: %s          \n\r", strerror(-res));
+				if (!data->h1_duck_active || data->h1_unduck_requested) {
+					printf(">> H1[ ] Already unducked\n");
+				} else {
+					int res = pw_duck_handle_unduck(data->handle, "Music",
+							data->h1_duration_ms);
+					if (res < 0)
+						printf(">> H1[#] Unduck rejected: %s\n", strerror(-res));
+					else {
+						data->h1_unduck_requested = true;
+						printf(">> H1[#] Unducking started (ramp: %ums)\n",
+							data->h1_duration_ms);
+					}
+				}
 			} else if (ch == 'D') {
-				int res = pw_duck_handle_duck(data->handle_2, "Music", 0.05f, 500);
+				int res = pw_duck_handle_duck(data->handle_2, "Music",
+						data->h2_level, data->h2_duration_ms);
 				if (res < 0)
-					printf("\r\n>> [Handle 2] Duck rejected: %s            \n\r", strerror(-res));
+					printf(">> H2[*] Duck rejected: %s\n", strerror(-res));
+				else {
+					data->h2_duck_active = true;
+					printf(">> H2[*] Ducking started (target: %.0f%%, ramp: %ums)\n",
+						data->h2_level * 100.0f, data->h2_duration_ms);
+				}
 			} else if (ch == 'U') {
-				int res = pw_duck_handle_unduck(data->handle_2, "Music", 500);
-				if (res < 0)
-					printf("\r\n>> [Handle 2] Unduck rejected: %s          \n\r", strerror(-res));
+				if (!data->h2_duck_active || data->h2_unduck_requested) {
+					printf(">> H2[ ] Already unducked\n");
+				} else {
+					int res = pw_duck_handle_unduck(data->handle_2, "Music",
+							data->h2_duration_ms);
+					if (res < 0)
+						printf(">> H2[*] Unduck rejected: %s\n", strerror(-res));
+					else {
+						data->h2_unduck_requested = true;
+						printf(">> H2[*] Unducking started (ramp: %ums)\n",
+							data->h2_duration_ms);
+					}
+				}
 			}
 		}
 	}
@@ -243,6 +326,21 @@ static void do_quit(void *userdata, int signal_number)
 	pw_main_loop_quit(data->loop);
 }
 
+static void print_usage(const char *progname)
+{
+	fprintf(stderr,
+		"Usage: %s [OPTIONS]\n"
+		"\n"
+		"Options:\n"
+		"  --h1-level <0.0-1.0>   Handle 1 duck target level (default: 0.20)\n"
+		"  --h1-duration <ms>     Handle 1 duck/unduck ramp duration (default: 1000)\n"
+		"  --h2-level <0.0-1.0>   Handle 2 duck target level (default: 0.05)\n"
+		"  --h2-duration <ms>     Handle 2 duck/unduck ramp duration (default: 500)\n"
+		"  --interval <ms>        Display refresh interval in ms (default: 100)\n"
+		"  -h, --help             Show this help\n",
+		progname);
+}
+
 int main(int argc, char *argv[])
 {
 	struct data data = { 0 };
@@ -252,6 +350,37 @@ int main(int argc, char *argv[])
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
 	int res = 0;
 	struct termios raw;
+
+	/* defaults */
+	data.h1_level       = 0.20f;
+	data.h1_duration_ms = 1000;
+	data.h2_level       = 0.05f;
+	data.h2_duration_ms = 500;
+	data.interval_ms    = 100;
+
+	static const struct option long_opts[] = {
+		{ "h1-level",    required_argument, NULL, 'a' },
+		{ "h1-duration", required_argument, NULL, 'b' },
+		{ "h2-level",    required_argument, NULL, 'c' },
+		{ "h2-duration", required_argument, NULL, 'e' },
+		{ "interval",    required_argument, NULL, 'i' },
+		{ "help",        no_argument,       NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+	int opt;
+	while ((opt = getopt_long(argc, argv, "h", long_opts, NULL)) != -1) {
+		switch (opt) {
+		case 'a': data.h1_level       = (float)atof(optarg); break;
+		case 'b': data.h1_duration_ms = (uint32_t)atoi(optarg); break;
+		case 'c': data.h2_level       = (float)atof(optarg); break;
+		case 'e': data.h2_duration_ms = (uint32_t)atoi(optarg); break;
+		case 'i': data.interval_ms    = (uint32_t)atoi(optarg); break;
+		case 'h':
+		default:
+			print_usage(argv[0]);
+			return opt == 'h' ? 0 : 1;
+		}
+	}
 
 	pw_init(&argc, &argv);
 
@@ -351,12 +480,18 @@ int main(int argc, char *argv[])
 		pw_impl_node_register(data.dummy_node, NULL);
 	}
 
-	printf("\r===============================================\r\n");
-	printf(" Interactive Ducking Demo (Role: Music)\r\n");
-	printf("===============================================\r\n");
-	printf(" Keys: [d]/[u]=Handle 1, [D]/[U]=Handle 2(Shift)\r\n\r\n");
+	printf("===============================================\n");
+	printf(" Interactive Ducking Demo (Role: Music)\n");
+	printf("===============================================\n");
+	printf(" Handle 1: level=%.0f%%  duration=%ums\n",
+		data.h1_level * 100.0f, data.h1_duration_ms);
+	printf(" Handle 2: level=%.0f%%  duration=%ums\n",
+		data.h2_level * 100.0f, data.h2_duration_ms);
+	printf(" Display interval: %ums\n", data.interval_ms);
+	printf(" Keys: [d]/[u]=Handle 1, [D]/[U]=Handle 2(Shift), [q]=Quit\n\n");
 
-	struct timespec tv = { .tv_sec = 0, .tv_nsec = 50 * SPA_NSEC_PER_MSEC };
+	struct timespec tv = { .tv_sec = 0,
+		.tv_nsec = (long)(data.interval_ms * SPA_NSEC_PER_MSEC) };
 	data.draw_timer = pw_loop_add_timer(pw_main_loop_get_loop(data.loop), draw_timer_cb, &data);
 	pw_loop_update_timer(pw_main_loop_get_loop(data.loop), data.draw_timer, &tv, &tv, false);
 
