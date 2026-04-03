@@ -3,13 +3,15 @@
 /* SPDX-License-Identifier: MIT */
 
 /*
- * Tests for role-based audio ducking (REQ-1 + REQ-2).
+ * Tests for queue-based role ducking.
  *
- * REQ-1: basic duck/unduck state machine, volume ramping, reject rules
- * REQ-2: handle-based API, multi-handle concurrency rules
- *
- * Tests run in-process (no PWTEST_ARG_DAEMON) so they call the module C API
- * directly after loading the module.
+ * Architecture under test:
+ *   - Per-role FIFO request queue; requests process strictly in order.
+ *   - Duck: level >= current → instant complete; level < current → ramp.
+ *   - Unduck: handle was minimum → ramp to next-min (or 1.0);
+ *             handle was not minimum → instant complete.
+ *   - No target nodes → always instant complete.
+ *   - Complete callback fires after every duck/unduck request finishes.
  */
 
 #include "config.h"
@@ -37,7 +39,7 @@
 #include "pwtest.h"
 
 /* ------------------------------------------------------------------ */
-/* Public API from module-role-ducking (declared here, defined in the module) */
+/* Public API from module-role-ducking */
 
 struct pw_duck_manager;
 struct pw_duck_handle;
@@ -49,25 +51,22 @@ enum pw_duck_state {
 	PW_DUCK_STATE_UNDUCKING,
 };
 
-/* Module → manager */
+typedef void (*pw_duck_complete_fn)(void *data, struct pw_duck_handle *handle,
+		const char *target_role, bool is_duck);
+
 SPA_EXPORT struct pw_duck_manager *pw_duck_manager_from_module(struct pw_impl_module *module);
-
-/* System-level state query (per role) */
-SPA_EXPORT enum pw_duck_state pw_duck_manager_get_state(struct pw_duck_manager *mgr,
+SPA_EXPORT enum pw_duck_state      pw_duck_manager_get_state(struct pw_duck_manager *mgr,
 		const char *target_role);
-
-/* Handle lifecycle (REQ-2-1) */
-SPA_EXPORT struct pw_duck_handle *pw_duck_manager_create_handle(struct pw_duck_manager *mgr);
-SPA_EXPORT void pw_duck_handle_destroy(struct pw_duck_handle *handle);
-
-/* Handle duck / unduck (REQ-2) */
-SPA_EXPORT int pw_duck_handle_duck(struct pw_duck_handle *handle,
+SPA_EXPORT float                   pw_duck_manager_get_level(struct pw_duck_manager *mgr,
+		const char *target_role);
+SPA_EXPORT struct pw_duck_handle  *pw_duck_manager_create_handle(struct pw_duck_manager *mgr,
+		pw_duck_complete_fn complete_fn, void *complete_data);
+SPA_EXPORT void                    pw_duck_handle_destroy(struct pw_duck_handle *handle);
+SPA_EXPORT int                     pw_duck_handle_duck(struct pw_duck_handle *handle,
 		const char *target_role, float level, uint32_t duration_ms);
-SPA_EXPORT int pw_duck_handle_unduck(struct pw_duck_handle *handle,
+SPA_EXPORT int                     pw_duck_handle_unduck(struct pw_duck_handle *handle,
 		const char *target_role, uint32_t duration_ms);
-
-/* Handle-level state query */
-SPA_EXPORT enum pw_duck_state pw_duck_handle_get_state(struct pw_duck_handle *handle,
+SPA_EXPORT enum pw_duck_state      pw_duck_handle_get_state(struct pw_duck_handle *handle,
 		const char *target_role);
 
 /* ------------------------------------------------------------------ */
@@ -76,12 +75,11 @@ SPA_EXPORT enum pw_duck_state pw_duck_handle_get_state(struct pw_duck_handle *ha
 #define TEST_MAX_CHANNELS 64
 
 struct test_node_ud {
-	struct spa_node   iface;
+	struct spa_node      iface;
 	struct spa_hook_list hooks;
-
-	float     volume;                      /* scalar SPA_PROP_volume */
-	float     volumes[TEST_MAX_CHANNELS];  /* SPA_PROP_channelVolumes (kept for compat) */
-	uint32_t  n_channels;
+	float                volume;
+	float                volumes[TEST_MAX_CHANNELS];
+	uint32_t             n_channels;
 };
 
 static int tnode_add_listener(void *object,
@@ -101,7 +99,6 @@ static int tnode_add_listener(void *object,
 	ninfo.n_params    = SPA_N_ELEMENTS(params);
 	ninfo.params      = params;
 	spa_node_emit_info(&ud->hooks, &ninfo);
-
 	return 0;
 }
 
@@ -112,9 +109,7 @@ static int tnode_enum_params(void *object, int seq, uint32_t id,
 	uint8_t buf[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
 	struct spa_pod_frame f[1];
-	struct spa_result_node_params result = {
-		.id = id, .index = 0, .next = 1,
-	};
+	struct spa_result_node_params result = { .id = id, .index = 0, .next = 1 };
 
 	(void)filter; (void)num;
 
@@ -143,18 +138,15 @@ static int tnode_set_param(void *object, uint32_t id, uint32_t flags,
 	struct spa_pod_prop *prop;
 
 	(void)flags;
-
 	if (id != SPA_PARAM_Props)
 		return -ENOENT;
 
 	SPA_POD_OBJECT_FOREACH(obj, prop) {
-		if (prop->key == SPA_PROP_volume) {
+		if (prop->key == SPA_PROP_volume)
 			spa_pod_get_float(&prop->value, &ud->volume);
-		}
-		else if (prop->key == SPA_PROP_channelVolumes) {
+		else if (prop->key == SPA_PROP_channelVolumes)
 			ud->n_channels = spa_pod_copy_array(&prop->value, SPA_TYPE_Float,
 					ud->volumes, TEST_MAX_CHANNELS);
-		}
 	}
 	return 0;
 }
@@ -228,9 +220,6 @@ static struct pw_impl_node *create_test_node(struct test_data *d,
 	struct pw_impl_node *node;
 	struct pw_properties *props;
 	struct test_node_ud *ud;
-	char buf[1024];
-	struct spa_pod_builder b;
-	struct spa_pod_frame f[1];
 
 	props = pw_properties_new(
 			PW_KEY_MEDIA_CLASS, "Stream/Output/Audio",
@@ -239,8 +228,7 @@ static struct pw_impl_node *create_test_node(struct test_data *d,
 	if (!props)
 		return NULL;
 
-	node = pw_context_create_node(d->context, props,
-			sizeof(struct test_node_ud));
+	node = pw_context_create_node(d->context, props, sizeof(struct test_node_ud));
 	if (!node)
 		return NULL;
 
@@ -255,20 +243,7 @@ static struct pw_impl_node *create_test_node(struct test_data *d,
 	ud->iface.iface = SPA_INTERFACE_INIT(
 			SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE,
 			&tnode_methods, ud);
-
 	pw_impl_node_set_implementation(node, &ud->iface);
-
-	if (n_channels > 0) {
-		spa_pod_builder_init(&b, buf, sizeof(buf));
-		spa_pod_builder_push_object(&b, &f[0],
-				SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-		spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
-				SPA_POD_Array(sizeof(float), SPA_TYPE_Float,
-						n_channels, init_volumes), 0);
-		pw_impl_node_set_param(node, SPA_PARAM_Props, 0,
-				spa_pod_builder_pop(&b, &f[0]));
-	}
-
 	pw_impl_node_register(node, NULL);
 
 	if (ud_out)
@@ -278,7 +253,7 @@ static struct pw_impl_node *create_test_node(struct test_data *d,
 }
 
 /* ================================================================
- * REQ-1 Tests (single-handle variants)
+ * Basic single-handle tests
  * ================================================================ */
 
 PWTEST(role_ducking_module_loads)
@@ -303,7 +278,7 @@ PWTEST(role_ducking_initial_state_unducked)
 	return PWTEST_PASS;
 }
 
-/* duck() with duration=0 immediately reduces target volume */
+/* duck(duration=0) immediately reduces target volume */
 PWTEST(role_ducking_duck_reduces_volume)
 {
 	struct test_data d = { 0 };
@@ -311,20 +286,17 @@ PWTEST(role_ducking_duck_reduces_volume)
 	struct pw_impl_node *node;
 	struct test_node_ud *ud;
 	float init_vols[2] = { 0.8f, 0.6f };
-	int res;
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	node = create_test_node(&d, "Music", init_vols, 2, &ud);
 	pwtest_ptr_notnull(node);
 
-	res = pw_duck_handle_duck(h, "Music", 0.2f, 0);
-	pwtest_int_eq(res, 0);
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music", 0.2f, 0), 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
-
 	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
@@ -333,7 +305,7 @@ PWTEST(role_ducking_duck_reduces_volume)
 	return PWTEST_PASS;
 }
 
-/* unduck() with duration=0 restores original volume */
+/* unduck(duration=0) restores original volume */
 PWTEST(role_ducking_unduck_restores_volume)
 {
 	struct test_data d = { 0 };
@@ -344,7 +316,7 @@ PWTEST(role_ducking_unduck_restores_volume)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	node = create_test_node(&d, "Music", init_vols, 2, &ud);
@@ -355,168 +327,7 @@ PWTEST(role_ducking_unduck_restores_volume)
 
 	pw_duck_handle_unduck(h, "Music", 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
-
 	pwtest_bool_true(float_eq(ud->volume, 1.0f));
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(h);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/* duck() while already DUCKING on same handle → -EBUSY (REQ-1 + REQ-2-2) */
-PWTEST(role_ducking_ducking_in_progress_rejects)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *h;
-	struct pw_impl_node *node;
-	struct test_node_ud *ud;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	h = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(h);
-
-	node = create_test_node(&d, "Music", init_vols, 1, &ud);
-	pwtest_ptr_notnull(node);
-
-	res = pw_duck_handle_duck(h, "Music", 0.2f, 2000);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKING);
-
-	/* Same handle, second duck → EBUSY */
-	res = pw_duck_handle_duck(h, "Music", 0.1f, 0);
-	pwtest_int_eq(res, -EBUSY);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKING);
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(h);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/* While DUCKED, duck() with lower level (more aggressive) → accepted */
-PWTEST(role_ducking_ducked_lower_level_accepted)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *h;
-	struct pw_impl_node *node;
-	struct test_node_ud *ud;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	h = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(h);
-
-	node = create_test_node(&d, "Music", init_vols, 1, &ud);
-	pwtest_ptr_notnull(node);
-
-	pw_duck_handle_duck(h, "Music", 0.5f, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKED);
-
-	res = pw_duck_handle_duck(h, "Music", 0.2f, 0);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKED);
-	pwtest_bool_true(float_eq(ud->volume, 0.2f));
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(h);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/* While DUCKED, duck() with same or higher level → -EBUSY */
-PWTEST(role_ducking_ducked_higher_level_rejected)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *h;
-	struct pw_impl_node *node;
-	struct test_node_ud *ud;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	h = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(h);
-
-	node = create_test_node(&d, "Music", init_vols, 1, &ud);
-	pwtest_ptr_notnull(node);
-
-	pw_duck_handle_duck(h, "Music", 0.2f, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKED);
-
-	res = pw_duck_handle_duck(h, "Music", 0.5f, 0);
-	pwtest_int_eq(res, -EBUSY);
-	pwtest_bool_true(float_eq(ud->volume, 0.2f));
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(h);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/* While UNDUCKING, more-aggressive duck() → accepted */
-PWTEST(role_ducking_unducking_lower_level_accepted)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *h;
-	struct pw_impl_node *node;
-	struct test_node_ud *ud;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	h = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(h);
-
-	node = create_test_node(&d, "Music", init_vols, 1, &ud);
-	pwtest_ptr_notnull(node);
-
-	pw_duck_handle_duck(h, "Music", 0.2f, 0);
-	pw_duck_handle_unduck(h, "Music", 3000);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_UNDUCKING);
-
-	res = pw_duck_handle_duck(h, "Music", 0.1f, 0);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKED);
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(h);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/* While UNDUCKING, less-aggressive duck() → -EBUSY */
-PWTEST(role_ducking_unducking_higher_level_rejected)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *h;
-	struct pw_impl_node *node;
-	struct test_node_ud *ud;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	h = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(h);
-
-	node = create_test_node(&d, "Music", init_vols, 1, &ud);
-	pwtest_ptr_notnull(node);
-
-	pw_duck_handle_duck(h, "Music", 0.2f, 0);
-	pw_duck_handle_unduck(h, "Music", 3000);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_UNDUCKING);
-
-	res = pw_duck_handle_duck(h, "Music", 0.5f, 0);
-	pwtest_int_eq(res, -EBUSY);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_UNDUCKING);
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -534,7 +345,7 @@ PWTEST(role_ducking_state_transitions_immediate)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	node = create_test_node(&d, "Music", init_vols, 1, NULL);
@@ -563,7 +374,7 @@ PWTEST(role_ducking_state_transitions_timed)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	node = create_test_node(&d, "Music", init_vols, 1, NULL);
@@ -606,18 +417,16 @@ PWTEST(role_ducking_no_volume_no_crash)
 	struct pw_duck_handle *h;
 	struct pw_impl_node *node;
 	float dummy = 0.0f;
-	int res;
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	node = create_test_node(&d, "Music", &dummy, 0, NULL);
 	pwtest_ptr_notnull(node);
 
-	res = pw_duck_handle_duck(h, "Music", 0.2f, 0);
-	pwtest_int_eq(res, 0);
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music", 0.2f, 0), 0);
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(h);
@@ -625,7 +434,7 @@ PWTEST(role_ducking_no_volume_no_crash)
 	return PWTEST_PASS;
 }
 
-/* Late-registered node gets current duck level immediately */
+/* Late-registered node immediately gets the current duck level */
 PWTEST(role_ducking_late_target_gets_current_level)
 {
 	struct test_data d = { 0 };
@@ -636,7 +445,7 @@ PWTEST(role_ducking_late_target_gets_current_level)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	pw_duck_handle_duck(h, "Music", 0.2f, 0);
@@ -644,7 +453,6 @@ PWTEST(role_ducking_late_target_gets_current_level)
 
 	node = create_test_node(&d, "Music", init_vols, 2, &ud);
 	pwtest_ptr_notnull(node);
-
 	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
 	pw_impl_node_destroy(node);
@@ -665,13 +473,11 @@ PWTEST(role_ducking_independent_roles)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
 	music_node = create_test_node(&d, "Music", music_vols, 1, &music_ud);
 	game_node  = create_test_node(&d, "Game",  game_vols,  1, &game_ud);
-	pwtest_ptr_notnull(music_node);
-	pwtest_ptr_notnull(game_node);
 
 	pw_duck_handle_duck(h, "Music", 0.2f, 0);
 
@@ -685,29 +491,21 @@ PWTEST(role_ducking_independent_roles)
 	return PWTEST_PASS;
 }
 
-/* Invalid arguments are rejected */
+/* Invalid arguments are rejected (-EINVAL) */
 PWTEST(role_ducking_invalid_args_rejected)
 {
 	struct test_data d = { 0 };
 	struct pw_duck_handle *h;
-	int res;
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h = pw_duck_manager_create_handle(d.mgr);
+	h = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h);
 
-	res = pw_duck_handle_duck(h, "Music", -0.1f, 0);
-	pwtest_int_eq(res, -EINVAL);
-
-	res = pw_duck_handle_duck(h, "Music", 1.1f, 0);
-	pwtest_int_eq(res, -EINVAL);
-
-	res = pw_duck_handle_duck(h, "Music", 0.2f, 5001);
-	pwtest_int_eq(res, -EINVAL);
-
-	res = pw_duck_handle_unduck(h, "Music", 5001);
-	pwtest_int_eq(res, -EINVAL);
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music", -0.1f, 0),    -EINVAL);
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music",  1.1f, 0),    -EINVAL);
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music",  0.2f, 5001), -EINVAL);
+	pwtest_int_eq(pw_duck_handle_unduck(h, "Music",       5001), -EINVAL);
 
 	pw_duck_handle_destroy(h);
 	teardown(&d);
@@ -715,10 +513,349 @@ PWTEST(role_ducking_invalid_args_rejected)
 }
 
 /* ================================================================
- * REQ-2 Tests: handle lifecycle and multi-handle concurrency
+ * Complete callback tests
  * ================================================================ */
 
-/* REQ-2-1: handle create/destroy */
+struct complete_counts {
+	int duck_count;
+	int unduck_count;
+};
+
+static void count_complete_cb(void *data, struct pw_duck_handle *handle,
+		const char *role, bool is_duck)
+{
+	struct complete_counts *c = data;
+	(void)handle; (void)role;
+	if (is_duck)
+		c->duck_count++;
+	else
+		c->unduck_count++;
+}
+
+/* Complete callback fires for duck(duration=0) */
+PWTEST(role_ducking_complete_callback_immediate)
+{
+	struct test_data d = { 0 };
+	struct complete_counts counts = { 0, 0 };
+	struct pw_duck_handle *h;
+	struct pw_impl_node *node;
+	float init_vols[1] = { 1.0f };
+
+	pwtest_int_eq(setup(&d), 0);
+
+	h = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &counts);
+	pwtest_ptr_notnull(h);
+
+	node = create_test_node(&d, "Music", init_vols, 1, NULL);
+	pwtest_ptr_notnull(node);
+
+	pw_duck_handle_duck(h, "Music", 0.2f, 0);
+	pwtest_int_eq(counts.duck_count, 1);
+	pwtest_int_eq(counts.unduck_count, 0);
+
+	pw_duck_handle_unduck(h, "Music", 0);
+	pwtest_int_eq(counts.duck_count, 1);
+	pwtest_int_eq(counts.unduck_count, 1);
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(h);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/* Complete callback fires immediately when no target nodes exist */
+PWTEST(role_ducking_complete_callback_no_target)
+{
+	struct test_data d = { 0 };
+	struct complete_counts counts = { 0, 0 };
+	struct pw_duck_handle *h;
+
+	pwtest_int_eq(setup(&d), 0);
+
+	h = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &counts);
+	pwtest_ptr_notnull(h);
+
+	/* No nodes registered for "Music" */
+	pw_duck_handle_duck(h, "Music", 0.2f, 500);
+	pwtest_int_eq(counts.duck_count, 1);  /* immediate, no ramp */
+
+	pw_duck_handle_unduck(h, "Music", 500);
+	pwtest_int_eq(counts.unduck_count, 1);
+
+	pw_duck_handle_destroy(h);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/* Complete callback fires after timed ramp */
+PWTEST(role_ducking_complete_callback_timed)
+{
+	struct test_data d = { 0 };
+	struct complete_counts counts = { 0, 0 };
+	struct pw_duck_handle *h;
+	struct pw_impl_node *node;
+	float init_vols[1] = { 1.0f };
+	int iters;
+
+	pwtest_int_eq(setup(&d), 0);
+
+	h = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &counts);
+	pwtest_ptr_notnull(h);
+
+	node = create_test_node(&d, "Music", init_vols, 1, NULL);
+	pwtest_ptr_notnull(node);
+
+	pw_duck_handle_duck(h, "Music", 0.2f, 50);
+	pwtest_int_eq(counts.duck_count, 0);  /* not yet */
+
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
+	for (iters = 0; iters < 50 && counts.duck_count == 0; iters++)
+		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
+
+	pwtest_int_eq(counts.duck_count, 1);
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(h);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/* ================================================================
+ * Queue ordering tests
+ * ================================================================ */
+
+/*
+ * duck(h, 0.2, 50ms) starts ramp.
+ * duck(h, 0.1, 0) is queued behind it.
+ * After first completes, second processes immediately (level < current).
+ */
+PWTEST(role_ducking_queue_duck_sequential)
+{
+	struct test_data d = { 0 };
+	struct complete_counts counts = { 0, 0 };
+	struct pw_duck_handle *h;
+	struct pw_impl_node *node;
+	struct test_node_ud *ud;
+	float init_vols[1] = { 1.0f };
+	int iters;
+
+	pwtest_int_eq(setup(&d), 0);
+
+	h = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &counts);
+	pwtest_ptr_notnull(h);
+
+	node = create_test_node(&d, "Music", init_vols, 1, &ud);
+	pwtest_ptr_notnull(node);
+
+	/* First duck: ramp to 0.2 over 50ms */
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music", 0.2f, 50), 0);
+	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKING);
+
+	/* Second duck queues: not yet started */
+	pwtest_int_eq(pw_duck_handle_duck(h, "Music", 0.1f, 0), 0);
+	pwtest_int_eq(counts.duck_count, 0);
+
+	/* Wait for first to complete */
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
+	for (iters = 0; iters < 50 && counts.duck_count < 2; iters++)
+		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
+
+	/* Both ducks should have completed, second is more aggressive */
+	pwtest_int_eq(counts.duck_count, 2);
+	pwtest_bool_true(float_eq(ud->volume, 0.1f));
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(h);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/*
+ * duck(h, 0.2, 0) → DUCKED.
+ * duck(h, 0.5, 0): level 0.5 >= current 0.2 → instant complete, volume rises to 0.5.
+ */
+PWTEST(role_ducking_queue_duck_higher_level_instant)
+{
+	struct test_data d = { 0 };
+	struct complete_counts counts = { 0, 0 };
+	struct pw_duck_handle *h;
+	struct pw_impl_node *node;
+	struct test_node_ud *ud;
+	float init_vols[1] = { 1.0f };
+
+	pwtest_int_eq(setup(&d), 0);
+
+	h = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &counts);
+	pwtest_ptr_notnull(h);
+
+	node = create_test_node(&d, "Music", init_vols, 1, &ud);
+	pwtest_ptr_notnull(node);
+
+	pw_duck_handle_duck(h, "Music", 0.2f, 0);
+	pwtest_int_eq(counts.duck_count, 1);
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
+
+	/* Higher level (less aggressive): instant complete */
+	pw_duck_handle_duck(h, "Music", 0.5f, 0);
+	pwtest_int_eq(counts.duck_count, 2);
+	/* effective = 0.5 (only handle, now at 0.5) */
+	pwtest_bool_true(float_eq(ud->volume, 0.5f));
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(h);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/*
+ * duck(h, 0.2, 50ms) → DUCKING.
+ * unduck(h, 0) queues behind.
+ * After duck completes, unduck processes: h was minimum → ramp? no, duration=0 → instant.
+ * State: UNDUCKED, vol = 1.0.
+ */
+PWTEST(role_ducking_queue_duck_then_unduck)
+{
+	struct test_data d = { 0 };
+	struct complete_counts counts = { 0, 0 };
+	struct pw_duck_handle *h;
+	struct pw_impl_node *node;
+	struct test_node_ud *ud;
+	float init_vols[1] = { 1.0f };
+	int iters;
+
+	pwtest_int_eq(setup(&d), 0);
+
+	h = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &counts);
+	pwtest_ptr_notnull(h);
+
+	node = create_test_node(&d, "Music", init_vols, 1, &ud);
+	pwtest_ptr_notnull(node);
+
+	pw_duck_handle_duck(h, "Music", 0.2f, 50);
+	pw_duck_handle_unduck(h, "Music", 0);
+
+	/* unduck queued; duck not finished yet */
+	pwtest_int_eq(counts.duck_count, 0);
+
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
+	for (iters = 0; iters < 50 && counts.unduck_count == 0; iters++)
+		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
+
+	pwtest_int_eq(counts.duck_count,   1);
+	pwtest_int_eq(counts.unduck_count, 1);
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
+	pwtest_bool_true(float_eq(ud->volume, 1.0f));
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(h);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/* ================================================================
+ * Unduck behavior: minimum vs non-minimum handle
+ * ================================================================ */
+
+/*
+ * A at 0.2 (minimum), B at 0.5.
+ * B unducks: B was NOT minimum → instant complete, volume stays 0.2.
+ */
+PWTEST(role_ducking_unduck_non_minimum_instant)
+{
+	struct test_data d = { 0 };
+	struct complete_counts cb_b = { 0, 0 };
+	struct pw_duck_handle *hA, *hB;
+	struct pw_impl_node *node;
+	struct test_node_ud *ud;
+	float init_vols[1] = { 1.0f };
+
+	pwtest_int_eq(setup(&d), 0);
+
+	hA = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
+	hB = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &cb_b);
+	pwtest_ptr_notnull(hA);
+	pwtest_ptr_notnull(hB);
+
+	node = create_test_node(&d, "Music", init_vols, 1, &ud);
+	pwtest_ptr_notnull(node);
+
+	pw_duck_handle_duck(hA, "Music", 0.2f, 0);
+	pw_duck_handle_duck(hB, "Music", 0.5f, 0);
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
+
+	/* B unducks: B is NOT the minimum (A=0.2 is) → instant complete */
+	pw_duck_handle_unduck(hB, "Music", 500);
+	pwtest_int_eq(cb_b.unduck_count, 1);        /* fired immediately */
+	pwtest_bool_true(float_eq(ud->volume, 0.2f)); /* A still holds 0.2 */
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(hA);
+	pw_duck_handle_destroy(hB);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/*
+ * A at 0.2 (minimum), B at 0.5.
+ * A unducks (duration=50ms): A was minimum → ramp to next-min (B's 0.5).
+ * After ramp: vol=0.5.
+ */
+PWTEST(role_ducking_unduck_minimum_ramps_to_next)
+{
+	struct test_data d = { 0 };
+	struct complete_counts cb_a = { 0, 0 };
+	struct pw_duck_handle *hA, *hB;
+	struct pw_impl_node *node;
+	struct test_node_ud *ud;
+	float init_vols[1] = { 1.0f };
+	int iters;
+
+	pwtest_int_eq(setup(&d), 0);
+
+	hA = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &cb_a);
+	hB = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
+	pwtest_ptr_notnull(hA);
+	pwtest_ptr_notnull(hB);
+
+	node = create_test_node(&d, "Music", init_vols, 1, &ud);
+	pwtest_ptr_notnull(node);
+
+	pw_duck_handle_duck(hA, "Music", 0.2f, 0);
+	pw_duck_handle_duck(hB, "Music", 0.5f, 0);
+	pwtest_bool_true(float_eq(ud->volume, 0.2f));
+
+	/* A unducks: was minimum, so ramp from 0.2 to 0.5 over 50ms */
+	pw_duck_handle_unduck(hA, "Music", 50);
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKING);
+	pwtest_int_eq(cb_a.unduck_count, 0);  /* ramp in progress */
+
+	pw_loop_enter(pw_main_loop_get_loop(d.loop));
+	for (iters = 0; iters < 50 && cb_a.unduck_count == 0; iters++)
+		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
+	pw_loop_leave(pw_main_loop_get_loop(d.loop));
+
+	pwtest_int_eq(cb_a.unduck_count, 1);
+	pwtest_bool_true(float_eq(ud->volume, 0.5f));
+	/* B still holds 0.5 */
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
+
+	pw_impl_node_destroy(node);
+	pw_duck_handle_destroy(hA);
+	pw_duck_handle_destroy(hB);
+	teardown(&d);
+	return PWTEST_PASS;
+}
+
+/* ================================================================
+ * Multi-handle tests
+ * ================================================================ */
+
 PWTEST(role_ducking_handle_create_destroy)
 {
 	struct test_data d = { 0 };
@@ -726,14 +863,12 @@ PWTEST(role_ducking_handle_create_destroy)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	h1 = pw_duck_manager_create_handle(d.mgr);
+	h1 = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
+	h2 = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 	pwtest_ptr_notnull(h1);
-
-	h2 = pw_duck_manager_create_handle(d.mgr);
 	pwtest_ptr_notnull(h2);
 	pwtest_ptr_ne(h1, h2);
 
-	/* Initial state per handle is UNDUCKED */
 	pwtest_int_eq(pw_duck_handle_get_state(h1, "Music"), PW_DUCK_STATE_UNDUCKED);
 	pwtest_int_eq(pw_duck_handle_get_state(h2, "Music"), PW_DUCK_STATE_UNDUCKED);
 
@@ -743,140 +878,51 @@ PWTEST(role_ducking_handle_create_destroy)
 	return PWTEST_PASS;
 }
 
-/* REQ-2-2: same handle, request while in progress → -EBUSY */
-PWTEST(role_ducking_handle_busy_rejects)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *h;
-	struct pw_impl_node *node;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	h = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(h);
-
-	node = create_test_node(&d, "Music", init_vols, 1, NULL);
-	pwtest_ptr_notnull(node);
-
-	/* Start long duck → DUCKING */
-	res = pw_duck_handle_duck(h, "Music", 0.3f, 2000);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(h, "Music"), PW_DUCK_STATE_DUCKING);
-
-	/* duck again on same handle while DUCKING → -EBUSY */
-	res = pw_duck_handle_duck(h, "Music", 0.1f, 0);
-	pwtest_int_eq(res, -EBUSY);
-
-	/* unduck on same handle while DUCKING → -EBUSY */
-	res = pw_duck_handle_unduck(h, "Music", 0);
-	pwtest_int_eq(res, -EBUSY);
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(h);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
 /*
- * REQ-2-3-1: A is DUCKING at level 0.2 (aggressive).
- * B requests level 0.5 (less aggressive → already covered).
- * B gets 0 immediately, no ramp started.
- * System state stays DUCKING.
+ * A ducks at 0.5 (50ms ramp).
+ * B queues a duck at 0.2 (duration=0).
+ * System stays DUCKING while A ramps.
+ * After A completes, B processes: 0.2 < 0.5 → instant (duration=0).
+ * Final: vol = min(0.5, 0.2) = 0.2.
  */
-PWTEST(role_ducking_multi_handle_less_aggressive_noop)
+PWTEST(role_ducking_multi_handle_queue_ordering)
 {
 	struct test_data d = { 0 };
+	struct complete_counts cbA = { 0, 0 }, cbB = { 0, 0 };
 	struct pw_duck_handle *hA, *hB;
 	struct pw_impl_node *node;
 	struct test_node_ud *ud;
 	float init_vols[1] = { 1.0f };
-	int res;
+	int iters;
 
 	pwtest_int_eq(setup(&d), 0);
 
-	hA = pw_duck_manager_create_handle(d.mgr);
-	hB = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(hA);
-	pwtest_ptr_notnull(hB);
-
-	node = create_test_node(&d, "Music", init_vols, 1, &ud);
-	pwtest_ptr_notnull(node);
-
-	/* A ducks aggressively (long ramp) */
-	res = pw_duck_handle_duck(hA, "Music", 0.2f, 2000);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_handle_get_state(hA, "Music"), PW_DUCK_STATE_DUCKING);
-
-	/* B ducks less aggressively → noop, returns 0 */
-	res = pw_duck_handle_duck(hB, "Music", 0.5f, 0);
-	pwtest_int_eq(res, 0);
-
-	/* System is still DUCKING (A's ramp in progress) */
-	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKING);
-
-	/* B is tracked as DUCKED (its level is already satisfied) */
-	pwtest_int_eq(pw_duck_handle_get_state(hB, "Music"), PW_DUCK_STATE_DUCKED);
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(hA);
-	pw_duck_handle_destroy(hB);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/*
- * REQ-2-3-2: A is DUCKING at level 0.5.
- * B requests level 0.2 (more aggressive → must wait for A).
- * B is queued; after A completes, B's duck is applied.
- */
-PWTEST(role_ducking_multi_handle_more_aggressive_queued)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *hA, *hB;
-	struct pw_impl_node *node;
-	struct test_node_ud *ud;
-	float init_vols[1] = { 1.0f };
-	int res, iters;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	hA = pw_duck_manager_create_handle(d.mgr);
-	hB = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(hA);
-	pwtest_ptr_notnull(hB);
+	hA = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &cbA);
+	hB = pw_duck_manager_create_handle(d.mgr, count_complete_cb, &cbB);
 
 	node = create_test_node(&d, "Music", init_vols, 1, &ud);
 	pwtest_ptr_notnull(node);
 
 	/* A starts a 50ms ramp to 0.5 */
-	res = pw_duck_handle_duck(hA, "Music", 0.5f, 50);
-	pwtest_int_eq(res, 0);
+	pwtest_int_eq(pw_duck_handle_duck(hA, "Music", 0.5f, 50), 0);
 	pwtest_int_eq(pw_duck_handle_get_state(hA, "Music"), PW_DUCK_STATE_DUCKING);
 
-	/* B requests more aggressive level 0.2 while A is DUCKING → queued */
-	res = pw_duck_handle_duck(hB, "Music", 0.2f, 0);
-	pwtest_int_eq(res, 0);
-
-	/* System should still be DUCKING (A's ramp) */
+	/* B queues duck at 0.2 — waits for A */
+	pwtest_int_eq(pw_duck_handle_duck(hB, "Music", 0.2f, 0), 0);
+	pwtest_int_eq(cbA.duck_count, 0);
+	pwtest_int_eq(cbB.duck_count, 0);
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKING);
 
-	/* Drive loop until A's ramp completes */
+	/* Drive loop until both complete */
 	pw_loop_enter(pw_main_loop_get_loop(d.loop));
-	for (iters = 0;
-	     iters < 50 && pw_duck_manager_get_state(d.mgr, "Music") == PW_DUCK_STATE_DUCKING;
-	     iters++)
+	for (iters = 0; iters < 50 && cbB.duck_count == 0; iters++)
 		pw_loop_iterate(pw_main_loop_get_loop(d.loop), 10);
 	pw_loop_leave(pw_main_loop_get_loop(d.loop));
 
-	/*
-	 * After A finishes: B's queued request must be processed.
-	 * System should have applied B's level 0.2 (immediate, duration=0).
-	 */
-	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
-	pwtest_int_eq(pw_duck_handle_get_state(hB, "Music"), PW_DUCK_STATE_DUCKED);
+	pwtest_int_eq(cbA.duck_count, 1);
+	pwtest_int_eq(cbB.duck_count, 1);
 	pwtest_bool_true(float_eq(ud->volume, 0.2f));
+	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 
 	pw_impl_node_destroy(node);
 	pw_duck_handle_destroy(hA);
@@ -886,89 +932,10 @@ PWTEST(role_ducking_multi_handle_more_aggressive_queued)
 }
 
 /*
- * REQ-2-4: System is DUCKING → unduck from another handle → -EBUSY.
- */
-PWTEST(role_ducking_multi_handle_unduck_during_ducking_rejected)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *hA, *hB;
-	struct pw_impl_node *node;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	hA = pw_duck_manager_create_handle(d.mgr);
-	hB = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(hA);
-	pwtest_ptr_notnull(hB);
-
-	node = create_test_node(&d, "Music", init_vols, 1, NULL);
-	pwtest_ptr_notnull(node);
-
-	/* A ducks with ramp (so system stays DUCKING) */
-	res = pw_duck_handle_duck(hA, "Music", 0.3f, 2000);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKING);
-
-	/* B tries to unduck while system is DUCKING → -EBUSY (REQ-2-4) */
-	res = pw_duck_handle_unduck(hB, "Music", 0);
-	pwtest_int_eq(res, -EBUSY);
-
-	/* System still DUCKING */
-	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKING);
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(hA);
-	pw_duck_handle_destroy(hB);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/*
- * REQ-2-4: System is UNDUCKING → duck from another handle → -EBUSY.
- */
-PWTEST(role_ducking_multi_handle_duck_during_unducking_rejected)
-{
-	struct test_data d = { 0 };
-	struct pw_duck_handle *hA, *hB;
-	struct pw_impl_node *node;
-	float init_vols[1] = { 1.0f };
-	int res;
-
-	pwtest_int_eq(setup(&d), 0);
-
-	hA = pw_duck_manager_create_handle(d.mgr);
-	hB = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(hA);
-	pwtest_ptr_notnull(hB);
-
-	node = create_test_node(&d, "Music", init_vols, 1, NULL);
-	pwtest_ptr_notnull(node);
-
-	/* A ducks immediately, then unducks with ramp → system UNDUCKING */
-	pw_duck_handle_duck(hA, "Music", 0.3f, 0);
-	res = pw_duck_handle_unduck(hA, "Music", 2000);
-	pwtest_int_eq(res, 0);
-	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKING);
-
-	/* B tries to duck while system is UNDUCKING → -EBUSY (REQ-2-4) */
-	res = pw_duck_handle_duck(hB, "Music", 0.2f, 0);
-	pwtest_int_eq(res, -EBUSY);
-
-	/* System still UNDUCKING */
-	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKING);
-
-	pw_impl_node_destroy(node);
-	pw_duck_handle_destroy(hA);
-	pw_duck_handle_destroy(hB);
-	teardown(&d);
-	return PWTEST_PASS;
-}
-
-/*
- * Multi-handle unduck: when A unducks, effective level recalculates to B's level.
- * A ducked at 0.2, B ducked at 0.5.  After A unducks: volume should restore to 0.5.
+ * Both A and B duck immediately (duration=0).
+ * A at 0.2, B at 0.5.  Effective = 0.2.
+ * A unducks: A was minimum → ramp to 0.5? But duration=0 → instant.
+ * B unducks: B was minimum (only one left) → instant to 1.0.
  */
 PWTEST(role_ducking_multi_handle_unduck_recalculates_level)
 {
@@ -980,29 +947,22 @@ PWTEST(role_ducking_multi_handle_unduck_recalculates_level)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	hA = pw_duck_manager_create_handle(d.mgr);
-	hB = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(hA);
-	pwtest_ptr_notnull(hB);
+	hA = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
+	hB = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 
 	node = create_test_node(&d, "Music", init_vols, 1, &ud);
 	pwtest_ptr_notnull(node);
 
-	/* Both handles duck; A more aggressive */
 	pw_duck_handle_duck(hA, "Music", 0.2f, 0);
 	pw_duck_handle_duck(hB, "Music", 0.5f, 0);
-
-	/* Effective level: min(0.2, 0.5) = 0.2 */
 	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
-	/* A unducks: effective level should now be B's 0.5 */
+	/* A unducks (instant): minimum → goes to B's 0.5 */
 	pw_duck_handle_unduck(hA, "Music", 0);
 	pwtest_bool_true(float_eq(ud->volume, 0.5f));
-
-	/* System still DUCKED because B holds 0.5 */
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_DUCKED);
 
-	/* B unducks: full restore */
+	/* B unducks (instant): minimum → restores to 1.0 */
 	pw_duck_handle_unduck(hB, "Music", 0);
 	pwtest_bool_true(float_eq(ud->volume, 1.0f));
 	pwtest_int_eq(pw_duck_manager_get_state(d.mgr, "Music"), PW_DUCK_STATE_UNDUCKED);
@@ -1025,10 +985,8 @@ PWTEST(role_ducking_handle_destroy_releases_duck)
 
 	pwtest_int_eq(setup(&d), 0);
 
-	hA = pw_duck_manager_create_handle(d.mgr);
-	hB = pw_duck_manager_create_handle(d.mgr);
-	pwtest_ptr_notnull(hA);
-	pwtest_ptr_notnull(hB);
+	hA = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
+	hB = pw_duck_manager_create_handle(d.mgr, NULL, NULL);
 
 	node = create_test_node(&d, "Music", init_vols, 1, &ud);
 	pwtest_ptr_notnull(node);
@@ -1037,7 +995,7 @@ PWTEST(role_ducking_handle_destroy_releases_duck)
 	pw_duck_handle_duck(hB, "Music", 0.5f, 0);
 	pwtest_bool_true(float_eq(ud->volume, 0.2f));
 
-	/* Destroy A → effective level rises to B's 0.5 */
+	/* Destroy A → effective rises to B's 0.5 */
 	pw_duck_handle_destroy(hA);
 	hA = NULL;
 	pwtest_bool_true(float_eq(ud->volume, 0.5f));
@@ -1060,32 +1018,37 @@ PWTEST(role_ducking_handle_destroy_releases_duck)
 
 PWTEST_SUITE(role_ducking)
 {
-	/* REQ-1 (single-handle) */
-	pwtest_add(role_ducking_module_loads,                    PWTEST_NOARG);
-	pwtest_add(role_ducking_initial_state_unducked,          PWTEST_NOARG);
-	pwtest_add(role_ducking_duck_reduces_volume,             PWTEST_NOARG);
-	pwtest_add(role_ducking_unduck_restores_volume,          PWTEST_NOARG);
-	pwtest_add(role_ducking_ducking_in_progress_rejects,     PWTEST_NOARG);
-	pwtest_add(role_ducking_ducked_lower_level_accepted,     PWTEST_NOARG);
-	pwtest_add(role_ducking_ducked_higher_level_rejected,    PWTEST_NOARG);
-	pwtest_add(role_ducking_unducking_lower_level_accepted,  PWTEST_NOARG);
-	pwtest_add(role_ducking_unducking_higher_level_rejected, PWTEST_NOARG);
-	pwtest_add(role_ducking_state_transitions_immediate,     PWTEST_NOARG);
-	pwtest_add(role_ducking_state_transitions_timed,         PWTEST_NOARG);
-	pwtest_add(role_ducking_no_volume_no_crash,              PWTEST_NOARG);
-	pwtest_add(role_ducking_late_target_gets_current_level,  PWTEST_NOARG);
-	pwtest_add(role_ducking_independent_roles,               PWTEST_NOARG);
-	pwtest_add(role_ducking_invalid_args_rejected,           PWTEST_NOARG);
+	/* Basic single-handle */
+	pwtest_add(role_ducking_module_loads,                PWTEST_NOARG);
+	pwtest_add(role_ducking_initial_state_unducked,      PWTEST_NOARG);
+	pwtest_add(role_ducking_duck_reduces_volume,         PWTEST_NOARG);
+	pwtest_add(role_ducking_unduck_restores_volume,      PWTEST_NOARG);
+	pwtest_add(role_ducking_state_transitions_immediate, PWTEST_NOARG);
+	pwtest_add(role_ducking_state_transitions_timed,     PWTEST_NOARG);
+	pwtest_add(role_ducking_no_volume_no_crash,          PWTEST_NOARG);
+	pwtest_add(role_ducking_late_target_gets_current_level, PWTEST_NOARG);
+	pwtest_add(role_ducking_independent_roles,           PWTEST_NOARG);
+	pwtest_add(role_ducking_invalid_args_rejected,       PWTEST_NOARG);
 
-	/* REQ-2 (multi-handle) */
-	pwtest_add(role_ducking_handle_create_destroy,                        PWTEST_NOARG);
-	pwtest_add(role_ducking_handle_busy_rejects,                          PWTEST_NOARG);
-	pwtest_add(role_ducking_multi_handle_less_aggressive_noop,            PWTEST_NOARG);
-	pwtest_add(role_ducking_multi_handle_more_aggressive_queued,          PWTEST_NOARG);
-	pwtest_add(role_ducking_multi_handle_unduck_during_ducking_rejected,  PWTEST_NOARG);
-	pwtest_add(role_ducking_multi_handle_duck_during_unducking_rejected,  PWTEST_NOARG);
-	pwtest_add(role_ducking_multi_handle_unduck_recalculates_level,       PWTEST_NOARG);
-	pwtest_add(role_ducking_handle_destroy_releases_duck,                 PWTEST_NOARG);
+	/* Complete callback */
+	pwtest_add(role_ducking_complete_callback_immediate, PWTEST_NOARG);
+	pwtest_add(role_ducking_complete_callback_no_target, PWTEST_NOARG);
+	pwtest_add(role_ducking_complete_callback_timed,     PWTEST_NOARG);
+
+	/* Queue ordering */
+	pwtest_add(role_ducking_queue_duck_sequential,        PWTEST_NOARG);
+	pwtest_add(role_ducking_queue_duck_higher_level_instant, PWTEST_NOARG);
+	pwtest_add(role_ducking_queue_duck_then_unduck,       PWTEST_NOARG);
+
+	/* Unduck: minimum vs non-minimum */
+	pwtest_add(role_ducking_unduck_non_minimum_instant,   PWTEST_NOARG);
+	pwtest_add(role_ducking_unduck_minimum_ramps_to_next, PWTEST_NOARG);
+
+	/* Multi-handle */
+	pwtest_add(role_ducking_handle_create_destroy,              PWTEST_NOARG);
+	pwtest_add(role_ducking_multi_handle_queue_ordering,        PWTEST_NOARG);
+	pwtest_add(role_ducking_multi_handle_unduck_recalculates_level, PWTEST_NOARG);
+	pwtest_add(role_ducking_handle_destroy_releases_duck,       PWTEST_NOARG);
 
 	return PWTEST_PASS;
 }

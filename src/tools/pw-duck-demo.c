@@ -34,7 +34,10 @@ struct pw_duck_manager;
 struct pw_duck_handle;
 
 SPA_EXPORT struct pw_duck_manager *pw_duck_manager_from_module(struct pw_impl_module *module);
-SPA_EXPORT struct pw_duck_handle  *pw_duck_manager_create_handle(struct pw_duck_manager *mgr);
+typedef void (*pw_duck_complete_fn)(void *data, struct pw_duck_handle *handle,
+		const char *target_role, bool is_duck);
+SPA_EXPORT struct pw_duck_handle  *pw_duck_manager_create_handle(struct pw_duck_manager *mgr,
+                                       pw_duck_complete_fn complete_fn, void *complete_data);
 SPA_EXPORT void                    pw_duck_handle_destroy(struct pw_duck_handle *handle);
 SPA_EXPORT int                     pw_duck_handle_duck(struct pw_duck_handle *handle,
                                        const char *target_role, float level, uint32_t duration_ms);
@@ -212,7 +215,7 @@ int main(int argc, char *argv[])
 	}
 
 	data.mgr    = pw_duck_manager_from_module(data.duck_module);
-	data.handle = pw_duck_manager_create_handle(data.mgr);
+	data.handle = pw_duck_manager_create_handle(data.mgr, NULL, NULL);
 
 	data.core = pw_context_connect(data.context, NULL, 0);
 	if (!data.core) {

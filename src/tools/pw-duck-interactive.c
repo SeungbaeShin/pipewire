@@ -26,6 +26,14 @@
 
 #include <sys/time.h>
 
+/* ANSI colour codes */
+#define COL_H1       "\033[1;33m"   /* bold yellow  — Handle 1 */
+#define COL_H2       "\033[1;36m"   /* bold cyan    — Handle 2 */
+#define COL_OK       "\033[1;32m"   /* bold green   — complete / restored */
+#define COL_WARN     "\033[1;35m"   /* bold magenta — ramp started */
+#define COL_ERR      "\033[1;31m"   /* bold red     — rejected */
+#define COL_RST      "\033[0m"      /* reset */
+
 #include <spa/param/props.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/utils/defs.h>
@@ -39,12 +47,6 @@
 struct pw_duck_manager;
 struct pw_duck_handle;
 
-SPA_EXPORT struct pw_duck_manager *pw_duck_manager_from_module(struct pw_impl_module *module);
-SPA_EXPORT struct pw_duck_handle  *pw_duck_manager_create_handle(struct pw_duck_manager *mgr);
-SPA_EXPORT void                    pw_duck_handle_destroy(struct pw_duck_handle *handle);
-SPA_EXPORT int                     pw_duck_handle_duck(struct pw_duck_handle *handle,
-                                       const char *target_role, float level, uint32_t duration_ms);
-
 enum pw_duck_state {
 	PW_DUCK_STATE_UNDUCKED = 0,
 	PW_DUCK_STATE_DUCKING,
@@ -52,11 +54,22 @@ enum pw_duck_state {
 	PW_DUCK_STATE_UNDUCKING,
 };
 
+typedef void (*pw_duck_complete_fn)(void *data, struct pw_duck_handle *handle,
+		const char *target_role, bool is_duck);
+
+SPA_EXPORT struct pw_duck_manager *pw_duck_manager_from_module(struct pw_impl_module *module);
+SPA_EXPORT struct pw_duck_handle  *pw_duck_manager_create_handle(struct pw_duck_manager *mgr,
+                                       pw_duck_complete_fn complete_fn, void *complete_data);
+SPA_EXPORT void                    pw_duck_handle_destroy(struct pw_duck_handle *handle);
+SPA_EXPORT int                     pw_duck_handle_duck(struct pw_duck_handle *handle,
+                                       const char *target_role, float level, uint32_t duration_ms);
 SPA_EXPORT int                     pw_duck_handle_unduck(struct pw_duck_handle *handle,
                                        const char *target_role, uint32_t duration_ms);
 SPA_EXPORT float                   pw_duck_manager_get_level(struct pw_duck_manager *mgr,
                                        const char *target_role);
 SPA_EXPORT enum pw_duck_state      pw_duck_manager_get_state(struct pw_duck_manager *mgr,
+                                       const char *target_role);
+SPA_EXPORT enum pw_duck_state      pw_duck_handle_get_state(struct pw_duck_handle *handle,
                                        const char *target_role);
 
 /* ------------------------------------------------------------------ */
@@ -87,11 +100,7 @@ struct data {
 	float                   prev_level;
 
 	bool                    h1_duck_active;
-	bool                    h1_duck_pending;
-	bool                    h1_unduck_pending;
 	bool                    h2_duck_active;
-	bool                    h2_duck_pending;
-	bool                    h2_unduck_pending;
 	bool                    prev_h1_duck_active;
 	bool                    prev_h2_duck_active;
 	struct timeval          h1_request_time;
@@ -147,6 +156,43 @@ static uint64_t elapsed_ms(const struct timeval *start)
 	return (uint64_t)(diff < 0 ? 0 : diff);
 }
 
+/* Called by module when a duck or unduck request completes */
+static void on_duck_complete(void *userdata, struct pw_duck_handle *handle,
+		const char *role, bool is_duck)
+{
+	struct data *data = userdata;
+	bool is_h1 = (handle == data->handle);
+	uint64_t ms = elapsed_ms(is_h1 ? &data->h1_request_time : &data->h2_request_time);
+
+	(void)role;
+
+	if (is_h1) {
+		if (is_duck) {
+			printf(COL_H1 ">> H1[#] Ducking ramp completed!" COL_RST
+				" [%lums]\n", (unsigned long)ms);
+		} else {
+			bool still_ducked = data->h2_duck_active;
+			printf(COL_OK ">> H1[ ] Unducking ramp completed!" COL_RST
+				"%s [%lums]\n",
+				still_ducked ? " (still ducked by H2)" : "",
+				(unsigned long)ms);
+			data->h1_duck_active = false;
+		}
+	} else {
+		if (is_duck) {
+			printf(COL_H2 ">> H2[*] Ducking ramp completed!" COL_RST
+				" [%lums]\n", (unsigned long)ms);
+		} else {
+			bool still_ducked = data->h1_duck_active;
+			printf(COL_OK ">> H2[ ] Unducking ramp completed!" COL_RST
+				"%s [%lums]\n",
+				still_ducked ? " (still ducked by H1)" : "",
+				(unsigned long)ms);
+			data->h2_duck_active = false;
+		}
+	}
+}
+
 static void draw_timer_cb(void *userdata, uint64_t expirations)
 {
 	struct data *data = userdata;
@@ -156,71 +202,71 @@ static void draw_timer_cb(void *userdata, uint64_t expirations)
 
 	(void)expirations;
 
+	/* Derive per-handle active state from the module, not from local flags.
+	 * This ensures the bar only changes colour when the handle is actually
+	 * processing (DUCKING or DUCKED), not merely queued. */
+	enum pw_duck_state h1s = pw_duck_handle_get_state(data->handle,   "Music");
+	enum pw_duck_state h2s = pw_duck_handle_get_state(data->handle_2, "Music");
+	bool h1_active = (h1s == PW_DUCK_STATE_DUCKING || h1s == PW_DUCK_STATE_DUCKED ||
+	                  h1s == PW_DUCK_STATE_UNDUCKING);
+	bool h2_active = (h2s == PW_DUCK_STATE_DUCKING || h2s == PW_DUCK_STATE_DUCKED ||
+	                  h2s == PW_DUCK_STATE_UNDUCKING);
+
 	if (state != data->prev_state) {
-		char h1 = data->h1_duck_active ? '#' : ' ';
-		char h2 = data->h2_duck_active ? '*' : ' ';
+		const char *h1col = h1_active ? COL_H1 : COL_RST;
+		const char *h2col = h2_active ? COL_H2 : COL_RST;
+		char h1 = h1_active ? '#' : ' ';
+		char h2 = h2_active ? '*' : ' ';
 		if (state == PW_DUCK_STATE_DUCKING)
-			printf(">> H1[%c] H2[%c] Ducking ramp started...\n", h1, h2);
+			printf(COL_WARN ">> " COL_RST
+				"%sH1[%c]" COL_RST " %sH2[%c]" COL_RST
+				COL_WARN " Ducking ramp started..." COL_RST "\n",
+				h1col, h1, h2col, h2);
 		else if (state == PW_DUCK_STATE_UNDUCKING)
-			printf(">> H1[%c] H2[%c] Unducking ramp started...\n", h1, h2);
+			printf(COL_WARN ">> " COL_RST
+				"%sH1[%c]" COL_RST " %sH2[%c]" COL_RST
+				COL_WARN " Unducking ramp started..." COL_RST "\n",
+				h1col, h1, h2col, h2);
 		data->prev_state = state;
 	}
 
-	/* Per-handle time-based completion: each handle fires when its own
-	 * duration has elapsed since the request, independent of the other handle. */
-	if (data->h1_duck_pending &&
-	    elapsed_ms(&data->h1_request_time) >= data->h1_duration_ms) {
-		printf(">> H1[#] Ducking ramp completed! [%lums]\n",
-			(unsigned long)elapsed_ms(&data->h1_request_time));
-		data->h1_duck_pending = false;
-	}
-	if (data->h2_duck_pending &&
-	    elapsed_ms(&data->h2_request_time) >= data->h2_duration_ms) {
-		printf(">> H2[*] Ducking ramp completed! [%lums]\n",
-			(unsigned long)elapsed_ms(&data->h2_request_time));
-		data->h2_duck_pending = false;
-	}
-	if (data->h1_unduck_pending &&
-	    elapsed_ms(&data->h1_request_time) >= data->h1_duration_ms) {
-		bool still_ducked = data->h2_duck_active && !data->h2_unduck_pending;
-		printf(">> H1[ ] Unducking ramp completed!%s [%lums]\n",
-			still_ducked ? " (still ducked by H2)" : "",
-			(unsigned long)elapsed_ms(&data->h1_request_time));
-		data->h1_unduck_pending = false;
-		data->h1_duck_active = false;
-	}
-	if (data->h2_unduck_pending &&
-	    elapsed_ms(&data->h2_request_time) >= data->h2_duration_ms) {
-		bool still_ducked = data->h1_duck_active && !data->h1_unduck_pending;
-		printf(">> H2[ ] Unducking ramp completed!%s [%lums]\n",
-			still_ducked ? " (still ducked by H1)" : "",
-			(unsigned long)elapsed_ms(&data->h2_request_time));
-		data->h2_unduck_pending = false;
-		data->h2_duck_active = false;
-	}
-
-	bool active_changed = (data->h1_duck_active != data->prev_h1_duck_active ||
-	                       data->h2_duck_active != data->prev_h2_duck_active);
+	bool active_changed = (h1_active != data->prev_h1_duck_active ||
+	                       h2_active != data->prev_h2_duck_active);
 	if (level != data->prev_level || active_changed) {
 		data->prev_level = level;
-		data->prev_h1_duck_active = data->h1_duck_active;
-		data->prev_h2_duck_active = data->h2_duck_active;
-		bool idle = !data->h1_duck_active && !data->h2_duck_active;
-		char h1 = data->h1_duck_active ? '#' : ' ';
-		char h2 = data->h2_duck_active ? '*' : ' ';
+		data->prev_h1_duck_active = h1_active;
+		data->prev_h2_duck_active = h2_active;
+		bool idle = !h1_active && !h2_active;
+
+		const char *h1col = h1_active ? COL_H1 : COL_RST;
+		const char *h2col = h2_active ? COL_H2 : COL_RST;
+		char h1 = h1_active ? '#' : ' ';
+		char h2 = h2_active ? '*' : ' ';
+
+		/* Determine bar colour and fill char */
+		const char *bar_col;
 		char fill_ch;
-		if (idle)
+		if (idle) {
+			bar_col = COL_RST;
 			fill_ch = '-';
-		else if (data->h1_duck_active && data->h2_duck_active)
-			fill_ch = (data->h2_level <= data->h1_level) ? '*' : '#';
-		else if (data->h2_duck_active)
+		} else if (h1_active && h2_active) {
+			bool h2_wins = (data->h2_level <= data->h1_level);
+			bar_col = h2_wins ? COL_H2 : COL_H1;
+			fill_ch = h2_wins ? '*' : '#';
+		} else if (h2_active) {
+			bar_col = COL_H2;
 			fill_ch = '*';
-		else
+		} else {
+			bar_col = COL_H1;
 			fill_ch = '#';
-		printf(" H1[%c] H2[%c]  Volume: [", h1, h2);
+		}
+
+		printf(" %sH1[%c]" COL_RST " %sH2[%c]" COL_RST "  Volume: [",
+			h1col, h1, h2col, h2);
+		printf("%s", bar_col);
 		for (int i = 0; i < 40; i++)
 			putchar(i < bars ? fill_ch : ' ');
-		printf("] %5.1f%%\n", level * 100.0f);
+		printf(COL_RST "] %5.1f%%\n", level * 100.0f);
 		fflush(stdout);
 	}
 }
@@ -287,55 +333,51 @@ static void on_stdin_event(void *userdata, int fd, uint32_t mask)
 				int res = pw_duck_handle_duck(data->handle, "Music",
 						data->h1_level, data->h1_duration_ms);
 				if (res < 0)
-					printf(">> H1[#] Duck rejected: %s\n", strerror(-res));
+					printf(COL_ERR ">> H1[#] Duck rejected: %s" COL_RST "\n",
+						strerror(-res));
 				else {
 					data->h1_duck_active = true;
-					data->h1_duck_pending = true;
 					gettimeofday(&data->h1_request_time, NULL);
-					printf(">> H1[#] Ducking started (target: %.0f%%, ramp: %ums)\n",
+					printf(COL_H1 ">> H1[#] Duck queued" COL_RST
+						" (target: %.0f%%, ramp: %ums)\n",
 						data->h1_level * 100.0f, data->h1_duration_ms);
 				}
 			} else if (ch == 'u') {
-				if (!data->h1_duck_active || data->h1_unduck_pending) {
-					printf(">> H1[ ] Already unducked\n");
-				} else {
-					int res = pw_duck_handle_unduck(data->handle, "Music",
-							data->h1_duration_ms);
-					if (res < 0)
-						printf(">> H1[#] Unduck rejected: %s\n", strerror(-res));
-					else {
-						data->h1_unduck_pending = true;
-						gettimeofday(&data->h1_request_time, NULL);
-						printf(">> H1[#] Unducking started (ramp: %ums)\n",
-							data->h1_duration_ms);
-					}
+				int res = pw_duck_handle_unduck(data->handle, "Music",
+						data->h1_duration_ms);
+				if (res < 0)
+					printf(COL_ERR ">> H1[#] Unduck rejected: %s" COL_RST "\n",
+						strerror(-res));
+				else {
+					gettimeofday(&data->h1_request_time, NULL);
+					printf(COL_H1 ">> H1[#] Unduck queued" COL_RST
+						" (ramp: %ums)\n",
+						data->h1_duration_ms);
 				}
 			} else if (ch == 'D') {
 				int res = pw_duck_handle_duck(data->handle_2, "Music",
 						data->h2_level, data->h2_duration_ms);
 				if (res < 0)
-					printf(">> H2[*] Duck rejected: %s\n", strerror(-res));
+					printf(COL_ERR ">> H2[*] Duck rejected: %s" COL_RST "\n",
+						strerror(-res));
 				else {
 					data->h2_duck_active = true;
-					data->h2_duck_pending = true;
 					gettimeofday(&data->h2_request_time, NULL);
-					printf(">> H2[*] Ducking started (target: %.0f%%, ramp: %ums)\n",
+					printf(COL_H2 ">> H2[*] Duck queued" COL_RST
+						" (target: %.0f%%, ramp: %ums)\n",
 						data->h2_level * 100.0f, data->h2_duration_ms);
 				}
 			} else if (ch == 'U') {
-				if (!data->h2_duck_active || data->h2_unduck_pending) {
-					printf(">> H2[ ] Already unducked\n");
-				} else {
-					int res = pw_duck_handle_unduck(data->handle_2, "Music",
-							data->h2_duration_ms);
-					if (res < 0)
-						printf(">> H2[*] Unduck rejected: %s\n", strerror(-res));
-					else {
-						data->h2_unduck_pending = true;
-						gettimeofday(&data->h2_request_time, NULL);
-						printf(">> H2[*] Unducking started (ramp: %ums)\n",
-							data->h2_duration_ms);
-					}
+				int res = pw_duck_handle_unduck(data->handle_2, "Music",
+						data->h2_duration_ms);
+				if (res < 0)
+					printf(COL_ERR ">> H2[*] Unduck rejected: %s" COL_RST "\n",
+						strerror(-res));
+				else {
+					gettimeofday(&data->h2_request_time, NULL);
+					printf(COL_H2 ">> H2[*] Unduck queued" COL_RST
+						" (ramp: %ums)\n",
+						data->h2_duration_ms);
 				}
 			}
 		}
@@ -464,8 +506,8 @@ int main(int argc, char *argv[])
 	}
 
 	data.mgr      = pw_duck_manager_from_module(data.duck_module);
-	data.handle   = pw_duck_manager_create_handle(data.mgr);
-	data.handle_2 = pw_duck_manager_create_handle(data.mgr);
+	data.handle   = pw_duck_manager_create_handle(data.mgr, on_duck_complete, &data);
+	data.handle_2 = pw_duck_manager_create_handle(data.mgr, on_duck_complete, &data);
 
 	data.core = pw_context_connect(data.context, NULL, 0);
 	if (!data.core) {
@@ -525,12 +567,13 @@ int main(int argc, char *argv[])
 	printf("===============================================\n");
 	printf(" Interactive Ducking Demo (Role: Music)\n");
 	printf("===============================================\n");
-	printf(" Handle 1: level=%.0f%%  duration=%ums\n",
+	printf(" " COL_H1 "Handle 1" COL_RST ": level=%.0f%%  duration=%ums"
+		"  keys: [" COL_H1 "d" COL_RST "]=duck [" COL_H1 "u" COL_RST "]=unduck\n",
 		data.h1_level * 100.0f, data.h1_duration_ms);
-	printf(" Handle 2: level=%.0f%%  duration=%ums\n",
+	printf(" " COL_H2 "Handle 2" COL_RST ": level=%.0f%%  duration=%ums"
+		"  keys: [" COL_H2 "D" COL_RST "]=duck [" COL_H2 "U" COL_RST "]=unduck\n",
 		data.h2_level * 100.0f, data.h2_duration_ms);
-	printf(" Display interval: %ums\n", data.interval_ms);
-	printf(" Keys: [d]/[u]=Handle 1, [D]/[U]=Handle 2(Shift), [q]=Quit\n\n");
+	printf(" Display interval: %ums  [q]=Quit\n\n", data.interval_ms);
 
 	struct timespec tv = { .tv_sec = 0,
 		.tv_nsec = (long)(data.interval_ms * SPA_NSEC_PER_MSEC) };
