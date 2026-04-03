@@ -24,6 +24,8 @@
 #include <unistd.h>
 #include <termios.h>
 
+#include <sys/time.h>
+
 #include <spa/param/props.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/utils/defs.h>
@@ -85,11 +87,15 @@ struct data {
 	float                   prev_level;
 
 	bool                    h1_duck_active;
-	bool                    h1_unduck_requested;
+	bool                    h1_duck_pending;
+	bool                    h1_unduck_pending;
 	bool                    h2_duck_active;
-	bool                    h2_unduck_requested;
+	bool                    h2_duck_pending;
+	bool                    h2_unduck_pending;
 	bool                    prev_h1_duck_active;
 	bool                    prev_h2_duck_active;
+	struct timeval          h1_request_time;
+	struct timeval          h2_request_time;
 
 	/* configurable via command-line options */
 	float                   h1_level;
@@ -132,6 +138,15 @@ static void reset_terminal(struct data *d)
 	}
 }
 
+static uint64_t elapsed_ms(const struct timeval *start)
+{
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	int64_t diff = (int64_t)(now.tv_sec - start->tv_sec) * 1000LL +
+	               (int64_t)(now.tv_usec - start->tv_usec) / 1000LL;
+	return (uint64_t)(diff < 0 ? 0 : diff);
+}
+
 static void draw_timer_cb(void *userdata, uint64_t expirations)
 {
 	struct data *data = userdata;
@@ -148,19 +163,40 @@ static void draw_timer_cb(void *userdata, uint64_t expirations)
 			printf(">> H1[%c] H2[%c] Ducking ramp started...\n", h1, h2);
 		else if (state == PW_DUCK_STATE_UNDUCKING)
 			printf(">> H1[%c] H2[%c] Unducking ramp started...\n", h1, h2);
-		else if (state == PW_DUCK_STATE_DUCKED) {
-			if (data->prev_state == PW_DUCK_STATE_UNDUCKING) {
-				printf(">> H1[%c] H2[%c] Unducking ramp completed! (still ducked by another handle)\n", h1, h2);
-				if (data->h1_unduck_requested) { data->h1_duck_active = false; data->h1_unduck_requested = false; }
-				if (data->h2_unduck_requested) { data->h2_duck_active = false; data->h2_unduck_requested = false; }
-			} else
-				printf(">> H1[%c] H2[%c] Ducking ramp completed!\n", h1, h2);
-		} else if (state == PW_DUCK_STATE_UNDUCKED) {
-			printf(">> H1[%c] H2[%c] Unducking ramp completed!\n", h1, h2);
-			data->h1_duck_active = false; data->h1_unduck_requested = false;
-			data->h2_duck_active = false; data->h2_unduck_requested = false;
-		}
 		data->prev_state = state;
+	}
+
+	/* Per-handle time-based completion: each handle fires when its own
+	 * duration has elapsed since the request, independent of the other handle. */
+	if (data->h1_duck_pending &&
+	    elapsed_ms(&data->h1_request_time) >= data->h1_duration_ms) {
+		printf(">> H1[#] Ducking ramp completed! [%lums]\n",
+			(unsigned long)elapsed_ms(&data->h1_request_time));
+		data->h1_duck_pending = false;
+	}
+	if (data->h2_duck_pending &&
+	    elapsed_ms(&data->h2_request_time) >= data->h2_duration_ms) {
+		printf(">> H2[*] Ducking ramp completed! [%lums]\n",
+			(unsigned long)elapsed_ms(&data->h2_request_time));
+		data->h2_duck_pending = false;
+	}
+	if (data->h1_unduck_pending &&
+	    elapsed_ms(&data->h1_request_time) >= data->h1_duration_ms) {
+		bool still_ducked = data->h2_duck_active && !data->h2_unduck_pending;
+		printf(">> H1[ ] Unducking ramp completed!%s [%lums]\n",
+			still_ducked ? " (still ducked by H2)" : "",
+			(unsigned long)elapsed_ms(&data->h1_request_time));
+		data->h1_unduck_pending = false;
+		data->h1_duck_active = false;
+	}
+	if (data->h2_unduck_pending &&
+	    elapsed_ms(&data->h2_request_time) >= data->h2_duration_ms) {
+		bool still_ducked = data->h1_duck_active && !data->h1_unduck_pending;
+		printf(">> H2[ ] Unducking ramp completed!%s [%lums]\n",
+			still_ducked ? " (still ducked by H1)" : "",
+			(unsigned long)elapsed_ms(&data->h2_request_time));
+		data->h2_unduck_pending = false;
+		data->h2_duck_active = false;
 	}
 
 	bool active_changed = (data->h1_duck_active != data->prev_h1_duck_active ||
@@ -254,11 +290,13 @@ static void on_stdin_event(void *userdata, int fd, uint32_t mask)
 					printf(">> H1[#] Duck rejected: %s\n", strerror(-res));
 				else {
 					data->h1_duck_active = true;
+					data->h1_duck_pending = true;
+					gettimeofday(&data->h1_request_time, NULL);
 					printf(">> H1[#] Ducking started (target: %.0f%%, ramp: %ums)\n",
 						data->h1_level * 100.0f, data->h1_duration_ms);
 				}
 			} else if (ch == 'u') {
-				if (!data->h1_duck_active || data->h1_unduck_requested) {
+				if (!data->h1_duck_active || data->h1_unduck_pending) {
 					printf(">> H1[ ] Already unducked\n");
 				} else {
 					int res = pw_duck_handle_unduck(data->handle, "Music",
@@ -266,7 +304,8 @@ static void on_stdin_event(void *userdata, int fd, uint32_t mask)
 					if (res < 0)
 						printf(">> H1[#] Unduck rejected: %s\n", strerror(-res));
 					else {
-						data->h1_unduck_requested = true;
+						data->h1_unduck_pending = true;
+						gettimeofday(&data->h1_request_time, NULL);
 						printf(">> H1[#] Unducking started (ramp: %ums)\n",
 							data->h1_duration_ms);
 					}
@@ -278,11 +317,13 @@ static void on_stdin_event(void *userdata, int fd, uint32_t mask)
 					printf(">> H2[*] Duck rejected: %s\n", strerror(-res));
 				else {
 					data->h2_duck_active = true;
+					data->h2_duck_pending = true;
+					gettimeofday(&data->h2_request_time, NULL);
 					printf(">> H2[*] Ducking started (target: %.0f%%, ramp: %ums)\n",
 						data->h2_level * 100.0f, data->h2_duration_ms);
 				}
 			} else if (ch == 'U') {
-				if (!data->h2_duck_active || data->h2_unduck_requested) {
+				if (!data->h2_duck_active || data->h2_unduck_pending) {
 					printf(">> H2[ ] Already unducked\n");
 				} else {
 					int res = pw_duck_handle_unduck(data->handle_2, "Music",
@@ -290,7 +331,8 @@ static void on_stdin_event(void *userdata, int fd, uint32_t mask)
 					if (res < 0)
 						printf(">> H2[*] Unduck rejected: %s\n", strerror(-res));
 					else {
-						data->h2_unduck_requested = true;
+						data->h2_unduck_pending = true;
+						gettimeofday(&data->h2_request_time, NULL);
 						printf(">> H2[*] Unducking started (ramp: %ums)\n",
 							data->h2_duration_ms);
 					}
