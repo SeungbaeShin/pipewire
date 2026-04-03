@@ -196,6 +196,7 @@ test_apps = [
   'test-peaks',
   'test-resample',
   'test-resample-delay',
+  'test-volramp',
   ]
 
 foreach a : test_apps

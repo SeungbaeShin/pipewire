@@ -664,6 +664,10 @@ static struct client_data *client_new(struct server *s, int fd)
 #endif
 
 	pw_properties_setf(props, PW_KEY_MODULE_ID, "%d", d->module->global->id);
+	/* Store the accept()'d socket fd so the server can later call SO_PEERCRED
+	 * to get the real peer PID directly from the kernel.
+	 * The "pipewire.sec.*" namespace is protected from client modification. */
+	pw_properties_setf(props, "pipewire.sec.fd", "%d", fd);
 
 	client = pw_context_create_client(s->this.core,
 			protocol, props, sizeof(struct client_data));

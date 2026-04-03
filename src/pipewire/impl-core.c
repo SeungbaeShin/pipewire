@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <unistd.h>
+#include <sys/socket.h>
 
 #include <spa/debug/types.h>
 #include <spa/utils/string.h>
@@ -325,6 +326,36 @@ core_create_object(void *object,
 			goto error_properties;
 	} else
 		properties = NULL;
+
+	/* Check recording access control based on client PID obtained via SO_PEERCRED.
+	 * Capture streams (Stream/Input/...) are denied if the client PID is odd.
+	 * TODO: replace odd/even with external library call in module-access. */
+	if (properties) {
+		const char *media_class = pw_properties_get(properties, PW_KEY_MEDIA_CLASS);
+		if (media_class && strstr(media_class, "Input")) {
+			const struct pw_properties *client_props =
+				pw_impl_client_get_properties(client);
+			const char *fd_str = client_props ?
+				pw_properties_get(client_props, "pipewire.sec.fd") : NULL;
+			if (fd_str) {
+				struct ucred ucred;
+				socklen_t len = sizeof(ucred);
+				int sock_fd = atoi(fd_str);
+				if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &ucred, &len) == 0) {
+					if (ucred.pid % 2 != 0) {
+						res = -EACCES;
+						pw_log_warn("%p: client %p recording denied (pid=%d is odd)",
+								context, client, ucred.pid);
+						pw_resource_errorf_id(resource, new_id, res,
+								"recording not allowed");
+						goto error_exit;
+					}
+				} else {
+					pw_log_warn("%p: SO_PEERCRED failed on fd=%d: %m", context, sock_fd);
+				}
+			}
+		}
+	}
 
 	/* error will be posted */
 	obj = pw_impl_factory_create_object(factory, resource, type,
