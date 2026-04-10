@@ -1779,9 +1779,9 @@ struct pw_impl_client_node *pw_impl_client_node_new(struct pw_resource *resource
 	impl->client_pool = pw_impl_client_get_mempool(client);
 	this->flags = do_register ? 0 : 1;
 
-	pw_map_init(&impl->ports[0], 64, 64);
-	pw_map_init(&impl->ports[1], 64, 64);
-	pw_map_init(&impl->io_map, 64, 64);
+	pw_map_init(&impl->ports[0], 8, 64);
+	pw_map_init(&impl->ports[1], 8, 64);
+	pw_map_init(&impl->io_map, 8, 64);
 	pw_array_init(&impl->io_areas, 64 * sizeof(struct pw_memblock*));
 
 	this->resource = resource;

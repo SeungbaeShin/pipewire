@@ -1018,7 +1018,7 @@ struct pw_impl_port *pw_context_create_port(
 	spa_hook_list_init(&this->listener_list);
 	spa_hook_list_init(&impl->mix_hooks);
 
-	pw_map_init(&this->mix_port_map, 64, 64);
+	pw_map_init(&this->mix_port_map, 4, 64);
 
 	this->latency[SPA_DIRECTION_INPUT] = SPA_LATENCY_INFO(SPA_DIRECTION_INPUT);
 	this->latency[SPA_DIRECTION_OUTPUT] = SPA_LATENCY_INFO(SPA_DIRECTION_OUTPUT);

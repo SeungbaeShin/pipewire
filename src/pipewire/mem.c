@@ -171,7 +171,7 @@ struct pw_mempool *pw_mempool_new(struct pw_properties *props)
 	pw_log_debug("%p: new pagesize:%" PRIu32 "", this, impl->pagesize);
 
 	spa_hook_list_init(&impl->listener_list);
-	pw_map_init(&impl->map, 64, 64);
+	pw_map_init(&impl->map, 8, 64);
 	spa_list_init(&impl->blocks);
 
 	return this;

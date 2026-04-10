@@ -145,7 +145,7 @@ static void clear_items(struct metadata *this)
 	 * will operate on the new empty metadata. Otherwise, if a callbacks
 	 * adds new metadata we just keep on emptying the metadata forever. */
 	tmp = this->storage;
-	pw_array_init(&this->storage, 4096);
+	pw_array_init(&this->storage, 256);
 
 	pw_array_consume(item, &tmp)
 		clear_subjects(this, &tmp, item->subject);
@@ -221,7 +221,7 @@ static struct pw_metadata *metadata_init(struct metadata *this)
 			PW_TYPE_INTERFACE_Metadata,
 			PW_VERSION_METADATA,
 			&impl_metadata, this);
-	pw_array_init(&this->storage, 4096);
+	pw_array_init(&this->storage, 256);
         spa_hook_list_init(&this->hooks);
 	return (struct pw_metadata*)&this->iface;
 }

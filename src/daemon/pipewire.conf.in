@@ -12,9 +12,12 @@ context.properties = {
     ## Configure properties in the system.
     #library.name.system                   = support/libspa-support
     #context.data-loop.library.name.system = support/libspa-support
-    #support.dbus                          = true
+
+    # Idle memory optimization: disable D-Bus (no JACK/Bluetooth/Portal needed)
+    support.dbus                           = false
+
     #link.max-buffers                      = 64
-    link.max-buffers                       = 16                       # version < 3 clients can't handle more
+    link.max-buffers                       = 8                        # reduced from 16; no legacy clients
     #mem.warn-mlock                        = false
     #mem.allow-mlock                       = true
     #mem.mlock-all                         = false
@@ -26,7 +29,7 @@ context.properties = {
     #loop.rt-prio = -1            # -1 = use module-rt prio, 0 disable rt
     #loop.class = data.rt
     #thread.affinity = [ 0 1 ]    # optional array of CPUs
-    #context.num-data-loops = 1   # -1 = num-cpus, 0 = no data loops
+    context.num-data-loops = 1    # explicit: prevent accidental cpu-count expansion
     #
     #context.data-loops = [
     #    {   loop.rt-prio = -1
@@ -39,6 +42,13 @@ context.properties = {
 
     core.daemon = true              # listening for socket connections
     core.name   = pipewire-0        # core name and socket name
+
+    # Idle memory optimization: disable unused features
+    module.profiler           = false   # no pw-top/pw-profiler needed; saves 48KB/driver-node
+    module.portal             = false   # no Flatpak/D-Bus portal needed
+    module.x11.bell           = false   # no X11 bell needed
+    module.jackdbus-detect    = false   # no JACK needed
+    factory.freewheel-driver  = false   # no JACK freewheel needed
 
     ## Properties for the DSP configuration.
     #default.clock.rate          = 48000
@@ -76,18 +86,15 @@ context.spa-libs = {
     # that factory.
     #
     audio.convert.* = audioconvert/libspa-audioconvert
-    avb.*           = avb/libspa-avb
     api.alsa.*      = alsa/libspa-alsa
     api.v4l2.*      = v4l2/libspa-v4l2
     api.libcamera.* = libcamera/libspa-libcamera
-    api.bluez5.*    = bluez5/libspa-bluez5
-    api.vulkan.*    = vulkan/libspa-vulkan
-    api.jack.*      = jack/libspa-jack
     support.*       = support/libspa-support
     video.convert.* = videoconvert/libspa-videoconvert
     #filter.graph    = filter-graph/libspa-filter-graph
     #videotestsrc   = videotestsrc/libspa-videotestsrc
     #audiotestsrc   = audiotestsrc/libspa-audiotestsrc
+    # Removed: avb, api.bluez5 (Bluetooth), api.vulkan, api.jack (JACK) — not used
 }
 
 context.modules = [

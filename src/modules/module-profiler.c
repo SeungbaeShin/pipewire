@@ -111,8 +111,8 @@ struct node {
 
 	int64_t count;
 	struct spa_ringbuffer buffer;
-	uint8_t tmp[TMP_BUFFER];
-	uint8_t data[DATA_BUFFER];
+	uint8_t *tmp;   /* TMP_BUFFER bytes, allocated on demand when profiling enabled */
+	uint8_t *data;  /* DATA_BUFFER bytes, allocated on demand when profiling enabled */
 
 	uint64_t last_profile_time;
 
@@ -164,6 +164,9 @@ static void do_flush_event(void *data, uint64_t count)
 		int32_t avail;
 		uint32_t idx;
 
+		if (n->data == NULL)
+			continue;
+
 		avail = spa_ringbuffer_get_read_index(&n->buffer, &idx);
 
 		pw_log_trace("%p: node:%p avail %d", n, impl, avail);
@@ -212,6 +215,9 @@ static void context_do_profile(void *data)
 	struct spa_pod_builder b;
 	struct spa_pod_frame f[2];
 	uint32_t id = node->info.id;
+
+	if (n->tmp == NULL || n->data == NULL)
+		return;
 	struct pw_node_activation *a = node->rt.target.activation;
 	struct spa_io_position *pos = &a->position;
 	struct pw_node_target *t;
@@ -226,7 +232,7 @@ static void context_do_profile(void *data)
 
 	n->last_profile_time = a->signal_time;
 
-	spa_pod_builder_init(&b, n->tmp, sizeof(n->tmp));
+	spa_pod_builder_init(&b, n->tmp, TMP_BUFFER);
 	spa_pod_builder_push_object(&b, &f[0],
 			SPA_TYPE_OBJECT_Profiler, 0);
 
@@ -356,11 +362,24 @@ static const struct pw_impl_node_rt_events node_rt_events = {
 static void enable_node_profiling(struct node *n, bool enabled)
 {
 	if (enabled && !n->enabled) {
+		if (n->tmp == NULL)
+			n->tmp = malloc(TMP_BUFFER);
+		if (n->data == NULL)
+			n->data = malloc(DATA_BUFFER);
+		if (n->tmp == NULL || n->data == NULL) {
+			free(n->tmp); n->tmp = NULL;
+			free(n->data); n->data = NULL;
+			pw_log_warn("%p: failed to allocate profiler buffers", n);
+			return;
+		}
+		spa_ringbuffer_init(&n->buffer);
 		SPA_FLAG_SET(n->node->rt.target.activation->flags, PW_NODE_ACTIVATION_FLAG_PROFILER);
 		pw_impl_node_add_rt_listener(n->node, &n->node_rt_listener, &node_rt_events, n);
 	} else if (!enabled && n->enabled) {
 		SPA_FLAG_CLEAR(n->node->rt.target.activation->flags, PW_NODE_ACTIVATION_FLAG_PROFILER);
 		pw_impl_node_remove_rt_listener(n->node, &n->node_rt_listener);
+		free(n->tmp);  n->tmp = NULL;
+		free(n->data); n->data = NULL;
 	}
 	n->enabled = enabled;
 }

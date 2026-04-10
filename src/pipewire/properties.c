@@ -100,7 +100,7 @@ struct pw_properties *pw_properties_new(const char *key, ...)
 	const char *value;
 	int res = 0;
 
-	impl = properties_new(16);
+	impl = properties_new(4);
 	if (impl == NULL)
 		return NULL;
 
@@ -347,7 +347,7 @@ pw_properties_new_string(const char *object)
 	struct properties *impl;
 	int res;
 
-	impl = properties_new(16);
+	impl = properties_new(4);
 	if (impl == NULL)
 		return NULL;
 
@@ -368,7 +368,7 @@ pw_properties_new_string_checked(const char *object, size_t size, struct spa_err
 	struct properties *impl;
 	int res;
 
-	impl = properties_new(16);
+	impl = properties_new(4);
 	if (impl == NULL)
 		return NULL;
 

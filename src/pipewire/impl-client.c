@@ -464,7 +464,7 @@ struct pw_impl_client *pw_context_create_client(struct pw_impl_core *core,
 		goto error_free;
 	}
 
-	pw_array_init(&impl->permissions, 1024);
+	pw_array_init(&impl->permissions, sizeof(struct pw_permission) * 4);
 	p = pw_array_add(&impl->permissions, sizeof(struct pw_permission));
 	if (p == NULL) {
 		res = -errno;
@@ -647,6 +647,9 @@ void pw_impl_client_unref(struct pw_impl_client *client)
 
 	pw_map_clear(&client->objects);
 	pw_array_clear(&impl->permissions);
+#ifdef HAVE_MALLOC_TRIM
+	malloc_trim(0);
+#endif
 
 	spa_hook_remove(&impl->pool_listener);
 	pw_mempool_destroy(client->pool);
