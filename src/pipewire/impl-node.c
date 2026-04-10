@@ -1731,9 +1731,9 @@ struct pw_impl_node *pw_context_create_node(struct pw_context *context,
 	this->info.params = this->params;
 
 	spa_list_init(&this->input_ports);
-	pw_map_init(&this->input_port_map, 64, 64);
+	pw_map_init(&this->input_port_map, 4, 64);
 	spa_list_init(&this->output_ports);
-	pw_map_init(&this->output_port_map, 64, 64);
+	pw_map_init(&this->output_port_map, 4, 64);
 
 	spa_list_init(&this->rt.input_mix);
 	spa_list_init(&this->rt.output_mix);

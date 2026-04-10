@@ -12,6 +12,9 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <errno.h>
+#ifdef HAVE_MALLOC_TRIM
+#include <malloc.h>
+#endif
 
 #include <spa/utils/cleanup.h>
 #include <spa/utils/string.h>
@@ -325,6 +328,9 @@ void pw_impl_module_destroy(struct pw_impl_module *module)
 
 	if (pw_should_dlclose() && dlclose(impl->hnd) != 0)
 		pw_log_warn("%p: dlclose failed: %s", module, dlerror());
+#ifdef HAVE_MALLOC_TRIM
+	malloc_trim(0);
+#endif
 	free(impl);
 }
 

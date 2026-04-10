@@ -62,7 +62,7 @@ struct impl {
 	uint32_t cpu_count;
 
 	uint32_t n_data_loops;
-	struct data_loop data_loops[MAX_LOOPS];
+	struct data_loop *data_loops;
 };
 
 
@@ -211,6 +211,33 @@ static int setup_data_loops(struct impl *impl)
 		char key[512];
 		int r, len = strlen(str);
 		spa_autofree char *s = strndup(str, len);
+		uint32_t max_loops;
+
+		/* Count entries first to allocate exact size */
+		max_loops = 0;
+		{
+			struct spa_json ct[2];
+			spa_autofree char *sc = strndup(str, len);
+			if (spa_json_begin_array(&ct[0], sc, len) >= 0) {
+				struct spa_json dummy;
+				while (spa_json_enter_object(&ct[0], &dummy) > 0) {
+					const char *v; char k[4];
+					while (spa_json_object_next(&dummy, k, sizeof(k), &v) > 0)
+						;
+					max_loops++;
+					if (max_loops >= MAX_LOOPS)
+						break;
+				}
+			}
+		}
+		if (max_loops == 0)
+			max_loops = 1;
+
+		impl->data_loops = calloc(max_loops, sizeof(struct data_loop));
+		if (impl->data_loops == NULL) {
+			res = -ENOMEM;
+			goto exit;
+		}
 
 		i = 0;
 		if (spa_json_begin_array(&it[0], s, len) < 0) {
@@ -257,12 +284,21 @@ static int setup_data_loops(struct impl *impl)
 		if (count < 0)
 			count = impl->cpu_count;
 
-		impl->n_data_loops = count;
+		impl->n_data_loops = (uint32_t)count;
 		if (impl->n_data_loops > MAX_LOOPS) {
 			pw_log_warn("too many context.num-data-loops: %d, using %d",
 					impl->n_data_loops, MAX_LOOPS);
 			impl->n_data_loops = MAX_LOOPS;
 		}
+
+		if (impl->n_data_loops > 0) {
+			impl->data_loops = calloc(impl->n_data_loops, sizeof(struct data_loop));
+			if (impl->data_loops == NULL) {
+				res = -ENOMEM;
+				goto exit;
+			}
+		}
+
 		for (i = 0; i < impl->n_data_loops; i++) {
 			pw_properties_setf(pr, SPA_KEY_THREAD_NAME,  "data-loop.%d", i);
 			pw_properties_set(pr, "loop.prio-inherit",  "true");
@@ -424,7 +460,7 @@ struct pw_context *pw_context_new(struct pw_loop *main_loop,
 
 	pw_array_init(&this->factory_lib, 32);
 	pw_array_init(&this->objects, 32);
-	pw_map_init(&this->globals, 128, 32);
+	pw_map_init(&this->globals, 32, 32);
 
 	spa_list_init(&this->core_impl_list);
 	spa_list_init(&this->protocol_list);
@@ -662,8 +698,9 @@ void pw_context_destroy(struct pw_context *context)
 	for (i = 0; i < impl->n_data_loops; i++) {
 		if (impl->data_loops[i].impl)
 			pw_data_loop_destroy(impl->data_loops[i].impl);
-
 	}
+	free(impl->data_loops);
+	impl->data_loops = NULL;
 
 	if (context->pool)
 		pw_mempool_destroy(context->pool);

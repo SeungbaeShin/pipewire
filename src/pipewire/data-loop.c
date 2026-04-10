@@ -239,7 +239,7 @@ int pw_data_loop_start(struct pw_data_loop *loop)
 	if (!loop->running) {
 		struct spa_thread_utils *utils;
 		struct spa_thread *thr;
-		struct spa_dict_item items[3];
+		struct spa_dict_item items[4];
 		uint32_t n_items = 0;
 
 		loop->running = true;
@@ -253,6 +253,8 @@ int pw_data_loop_start(struct pw_data_loop *loop)
 					loop->affinity);
 		items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_THREAD_RESET_ON_FORK,
 				loop->reset_on_fork ? "true" : "false");
+		/* Reduce stack from default 8MB to 512KB; audio processing does not need deep stacks */
+		items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_THREAD_STACK_SIZE, "524288");
 
 		thr = spa_thread_utils_create(utils, &SPA_DICT_INIT(items, n_items), do_loop, loop);
 		loop->thread = (pthread_t)thr;

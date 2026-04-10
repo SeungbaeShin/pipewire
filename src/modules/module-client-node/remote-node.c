@@ -140,8 +140,7 @@ static void mix_init(struct mix *mix, struct pw_impl_port *port,
 	mix->mix.peer_id = peer_id;
 	if (mix_id != SPA_ID_INVALID)
 		pw_impl_port_init_mix(port, &mix->mix);
-	pw_array_init(&mix->buffers, 32);
-	pw_array_ensure_size(&mix->buffers, sizeof(struct buffer) * 64);
+	pw_array_init(&mix->buffers, sizeof(struct buffer) * 4);
 }
 
 static struct mix *find_mix(struct node_data *data,
