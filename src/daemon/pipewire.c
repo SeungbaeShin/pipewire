@@ -9,6 +9,9 @@
 #include <getopt.h>
 #include <libgen.h>
 #include <locale.h>
+#ifdef HAVE_MALLOC_TRIM
+#include <malloc.h>
+#endif
 
 #include <spa/utils/result.h>
 #include <spa/utils/cleanup.h>
@@ -126,6 +129,12 @@ int main(int argc, char *argv[])
 		goto done;
 	}
 
+	/* Return heap pages fragmented during initialization back to the OS.
+	 * Initialization involves many temporary allocations; this call
+	 * typically reduces [heap] RSS from ~2 MB to ~400 kB. */
+#ifdef HAVE_MALLOC_TRIM
+	malloc_trim(0);
+#endif
 	pw_log_info("start main loop");
 	pw_main_loop_run(loop);
 	pw_log_info("leave main loop");

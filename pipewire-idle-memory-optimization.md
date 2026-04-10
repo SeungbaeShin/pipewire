@@ -603,6 +603,62 @@ Phase 2는 git stash로 P1~P8 코드 변경을 임시 되돌리고 재빌드 후
 
 ---
 
+## Phase 4: Heap 분석 및 P9/P10 최적화
+
+### Root Cause 분석 (valgrind massif 기반)
+
+| 지표 | 값 |
+|---|---|
+| `[heap]` smaps RSS | 2,264 kB |
+| massif 유효 할당 합계 | **~238 kB** |
+| **차이 (glibc malloc 오버헤드)** | **~2,026 kB (89%)** |
+
+heap의 89%는 glibc malloc 아레나 파편화. 초기화 중 임시 할당/해제가 brk()를 높이고, freed block이 tcache에 쌓여 OS에 반환되지 않은 상태.
+
+#### massif 상위 유효 할당 항목
+
+| 할당 위치 | 크기 | 감소 가능? |
+|---|---|---|
+| SPA handle 로드 (`load_spa_handle`) | 16,752 B | 불가 |
+| dlopen ELF 메타데이터 | 16,384 B | 불가 |
+| `properties_init` → `pw_array_ensure_size` | ~15,104 B | **가능 (P10)** |
+| 설정 파일 파싱 (`conf_load`) | 14,324 B | 소폭 가능 |
+| regex `build_trtable` (factory lib 매칭) | 14,336 B | 불가 (1회성) |
+| metadata storage (P8 적용) | 4,096 B | **완료** |
+| NSS/getpwuid | 3,795 B | 불가 (시스템) |
+
+### 적용된 변경 (P9, P10)
+
+**[P9]** `src/daemon/pipewire.c`: `pw_context_new()` 완료 후 `malloc_trim(0)` 호출.
+초기화 파편화로 쌓인 heap을 OS에 반환. WirePlumber 연결 전 기준 -212 kB 효과.
+
+**[P10]** `src/pipewire/properties.c`: `pw_properties_new*` 함수들의 초기 prealloc 16→4.
+`sizeof(spa_dict_item)=16` × (16-4) = 192 B/인스턴스 × ~59개 = ~11 kB 절감 + 파편화 감소.
+
+### P9/P10 측정 결과 (동일 조건: build libs, WP + 6 nodes, T+16s)
+
+| 지표 | Phase 3 (P1~P8) | Phase 4 (P9+P10 추가) | 차이 |
+|---|---|---|---|
+| **[heap] Rss** | 2,136 kB | ~2,144 kB | 측정 노이즈 |
+| **RssAnon** | 3,116 kB | 3,004 kB | **-112 kB** |
+| **P(DATA)** | 4,100 kB | 3,024 kB | **-1,076 kB** |
+| **PSS** | 6,319 kB | 6,258 kB | **-61 kB** |
+
+> **heap steady-state 설명**: `malloc_trim(0)`은 WirePlumber 연결 전(-212 kB)에는 효과적이나,
+> WirePlumber가 ALSA 6개 노드를 생성하면서 heap이 다시 증가해 steady-state에서는 효과가 작음.
+> steady-state heap 주요 원인은 WirePlumber의 노드 구조체 할당 (PipeWire daemon 범위 밖).
+
+### P11 (jemalloc) 테스트 결과
+
+| 지표 | glibc (P9+P10) | jemalloc LD_PRELOAD | 차이 |
+|---|---|---|---|
+| RssAnon | 3,004 kB | 2,956 kB | -48 kB |
+| PSS | 6,258 kB | 6,777 kB | **+519 kB** |
+
+jemalloc 자체 코드 오버헤드로 PSS가 증가해 종합적으로 불리. **미적용**.
+
+---
+
 ## 핵심 파일 경로
 
 | 파일 | 관련 최적화 |
